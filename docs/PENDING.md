@@ -8,7 +8,7 @@ what to consolidate. The target doesn't lower the bar: a lab should carry a real
 scenario and teach a concept. The parts of this list that the existing exercises don't cover
 are not started.
 
-Exercise counts (<!-- count:total -->1,873<!-- /count --> total):
+Exercise counts (<!-- count:total -->1,877<!-- /count --> total):
 
 | Topic | Exercises | Target | Track | Module files |
 |---|---|---|---|---|
@@ -22,7 +22,7 @@ Exercise counts (<!-- count:total -->1,873<!-- /count --> total):
 | Defensive security | <!-- count:defensive -->103<!-- /count --> | 250 | `defensive` | `exercises/defensive/` |
 | Programming | <!-- count:programming -->147<!-- /count --> | 250 | `programming` | `exercises/programming/` |
 | Data science | <!-- count:datascience -->83<!-- /count --> | 250 | `datascience` | `exercises/datascience/` |
-| Git | <!-- count:git -->275<!-- /count --> | 250 | `git` | `exercises/git/` |
+| Git | <!-- count:git -->279<!-- /count --> | 250 | `git` | `exercises/git/` |
 | Terraform | <!-- count:terraform -->120<!-- /count --> | 250 | `terraform` | `exercises/terraform/` |
 | Ansible | <!-- count:ansible -->89<!-- /count --> | 250 | `ansible` | `exercises/ansible/` |
 | Algorithms | <!-- count:algorithms -->70<!-- /count --> | 250 | `algorithms` | `exercises/algorithms/` |
@@ -482,7 +482,7 @@ then GitOps for Kubernetes, then Git LFS.
 | **Git LFS** | Done in `exercises/git/23-lfs.yaml` (git-256..262), on a local Gitea | | |
 | **Credential helpers and HTTPS auth** | Done in `exercises/git/24-credentials.yaml` (git-263..268) | | |
 | **Pull-request workflows** | Done in `exercises/git/25-pull-requests.yaml` (git-269..275), on Gitea | | |
-| **A config directory with its own repo** | A tool "versions" `~/.aws/config` with `git -C ~/.aws`, but `$HOME` is already a dotfiles repo, so the commits (and `credentials`) land in the home repo. Fix it with its own `git init`, `env -u GIT_DIR -u GIT_WORK_TREE`, and a deny-all `.gitignore` that allows only `config`. Then restore an earlier config from that history | Any VM | Added 2026-11-26 from an ops-tool review |
+| **A config directory with its own repo** | Done in `exercises/git/26-config-dirs.yaml` (git-276..279): its own repository and a deny-all `.gitignore`, removing the key from unpushed dotfiles commits (every ref, reflog, `gc`), a tool immune to an inherited `GIT_DIR`/`GIT_INDEX_FILE` (`git rev-parse --local-env-vars`), restoring one profile from before a tidy-up | | |
 
 ## Shared lab foundations
 

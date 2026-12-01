@@ -3130,3 +3130,65 @@ cy_probe() {
   kubectl -n "$1" run "probe-$RANDOM" --rm -i --quiet --image=curlimages/curl:8.11.1 --restart=Never -- \
     curl -s -m 5 -o /dev/null -w '%{http_code}' "$2" 2>/dev/null | tail -c 3
 }
+
+# ===== Git: a config directory with its own repository (git-276..279) =====
+# /lab/home stands in for ~, a dotfiles repository; /lab/home/.aws is the config directory.
+CFG_HOME=/lab/home
+# cg ARGS -> git as root on the lab user's repositories, with the dotfiles owner's identity
+cg() { git -c safe.directory='*' -c user.name='Sam Rivera' -c user.email=sam@lab.test -c init.defaultBranch=main -c advice.addEmbeddedRepo=false "$@"; }
+# cfg_aws DIR -> DIR/config (default + staging) and DIR/credentials with a fresh fake key;
+# the key id and secret go to $KL_STATE/aws-key and $KL_STATE/aws-secret
+cfg_aws() {
+  local d=$1 id sec
+  id=AKIA$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n' | tr a-f A-F)
+  sec=$(od -An -tx1 -N20 /dev/urandom | tr -d ' \n')
+  echo "$id" >"$KL_STATE/aws-key"; echo "$sec" >"$KL_STATE/aws-secret"
+  mkdir -p "$d"
+  printf '[default]\nregion = eu-central-1\noutput = json\n\n[profile staging]\nregion = eu-central-1\nrole_arn = arn:aws:iam::111122223333:role/deploy\nsource_profile = default\n' >"$d/config"
+  printf '[default]\naws_access_key_id = %s\naws_secret_access_key = %s\n' "$id" "$sec" >"$d/credentials"
+  chmod 600 "$d/credentials"
+}
+# cfg_dotfiles [bare] -> /lab/home with .bashrc, .vimrc, .gitignore in three commits, in a
+# normal repository (/lab/home/.git) or a bare one (/lab/home/.dotfiles, the "bare dotfiles" pattern)
+cfg_dotfiles() {
+  local h=$CFG_HOME
+  rm -rf "$h"; mkdir -p "$h"
+  if [ "${1:-}" = bare ]; then
+    cg init -q --bare "$h/.dotfiles"; cg --git-dir="$h/.dotfiles" config status.showUntrackedFiles no
+    _cfg_g() { cg -C "$h" --git-dir="$h/.dotfiles" --work-tree="$h" "$@"; }
+    printf '.dotfiles/\n.cache/\n.bash_history\n.lesshst\n' >"$h/.gitignore"
+  else
+    cg init -q "$h"
+    _cfg_g() { cg -C "$h" "$@"; }
+    printf '.cache/\n.bash_history\n.lesshst\n' >"$h/.gitignore"
+  fi
+  printf 'export EDITOR=vim\nalias ll="ls -l"\n' >"$h/.bashrc"
+  _cfg_g add .bashrc; _cfg_g commit -qm "Add bashrc"
+  printf 'syntax on\nset expandtab\n' >"$h/.vimrc"
+  _cfg_g add .vimrc; _cfg_g commit -qm "Add vimrc"
+  _cfg_g add .gitignore; _cfg_g commit -qm "Ignore caches and history"
+  unset -f _cfg_g
+}
+# cfg_tool -> /lab/bin/aws-config-save, the team's tool: commits whatever changed in the config
+# directory (AWS_CFG_DIR, default /lab/home/.aws), with an optional message
+cfg_tool() {
+  mkdir -p /lab/bin
+  cat >/lab/bin/aws-config-save <<'SH'
+#!/bin/bash
+# Keep a history of the AWS config. Run it after every change; the nightly job runs it too.
+#   aws-config-save ["message"]      AWS_CFG_DIR overrides the directory (default /lab/home/.aws)
+set -e
+dir=${AWS_CFG_DIR:-/lab/home/.aws}
+msg=${1:-"aws config: $(date +%F)"}
+cd "$dir"
+git add -A
+git diff --cached --quiet || git -c user.name=aws-config-save -c user.email=bot@lab.test commit -qm "$msg"
+SH
+  chmod 755 /lab/bin/aws-config-save
+}
+# cfg_own -> hand /lab/home, /lab/bin and /lab/remotes to the lab user
+cfg_own() { chown -R "$(lab_user):" "$CFG_HOME" /lab/bin /lab/remotes 2>/dev/null || true; }
+# cfg_secret_in GITDIR -> true when any object in the repository (reachable or not) holds the secret
+cfg_secret_in() {
+  git -c safe.directory='*' --git-dir="$1" cat-file --batch-all-objects --batch 2>/dev/null | grep -aqF "$(cat "$KL_STATE/aws-secret")"
+}
