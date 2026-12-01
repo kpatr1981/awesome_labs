@@ -8,12 +8,12 @@ what to consolidate. The target doesn't lower the bar: a lab should carry a real
 scenario and teach a concept. The parts of this list that the existing exercises don't cover
 are not started.
 
-Exercise counts (<!-- count:total -->1,877<!-- /count --> total):
+Exercise counts (<!-- count:total -->1,882<!-- /count --> total):
 
 | Topic | Exercises | Target | Track | Module files |
 |---|---|---|---|---|
 | Docker | <!-- count:docker -->186<!-- /count --> | 250 | `docker` | `exercises/docker/` |
-| Kubernetes | <!-- count:kubernetes -->327<!-- /count --> | 250 | `kubernetes` | `exercises/kubernetes/` |
+| Kubernetes | <!-- count:kubernetes -->332<!-- /count --> | 250 | `kubernetes` | `exercises/kubernetes/` |
 | Offensive security | <!-- count:offsec -->83<!-- /count --> | 250 | `offsec` | `exercises/offsec/` |
 | Linux & systems | <!-- count:linux -->86<!-- /count --> | 250 | `linux` | `exercises/linux/` |
 | Networking | <!-- count:networking -->106<!-- /count --> | 250 | `networking` | `exercises/networking/` |
@@ -469,11 +469,11 @@ then GitOps for Kubernetes, then Git LFS.
 | **Write your own controller** | A small operator with controller-runtime (Go) or kopf (Python): the reconcile loop, finalizers, status conditions, a controller that hot-loops | k8s lab | CRDs are covered; nothing writes a controller yet |
 | **Already queued** | | | *Linkerd service mesh* and *Cluster backup with Velero* in *Next round*; *Canary releases with Argo Rollouts* in *Even more ideas* |
 | **Smaller** | kube-proxy in IPVS or nftables mode, dual-stack Services | k8s lab | |
-| **Quiesce a namespace and put it back exactly** | Before maintenance, suspend the CronJobs, pause the HPAs, scale the Deployments to 0 and wait until every Job pod has finished, all recorded in a state file. Then restore the original settings. Traps: a CronJob that was already suspended stays suspended, a Deployment that was meant to be at 0 stays at 0, and an app that was unready *before* you started (Deployment status plus ready EndpointSlices) is recorded as a baseline and not blamed on the maintenance. Incident version: a half-finished run left everything at 0, so restore it from the state file. Checks compare the end state with the snapshot | k8s lab | Added 2026-11-26 from an ops-tool review, like the next four rows. KEDA's `autoscaling.keda.sh/paused` annotation is an optional extension (see the *KEDA* row in *Even more ideas*) |
-| **Plan, then apply, with a drift guard** | A maintenance script records each object's `metadata.uid` and a hash of its spec (`jq -cS .spec \| sha256sum`) at plan time and refuses to act when the object was recreated or edited in between. The check recreates one Deployment and edits another between plan and execute. Also: the plan is bound to a hash of the script's own code, so a changed script needs a new plan | k8s lab | The capstone for the row above |
-| **A lock in the cluster** | A ConfigMap or `coordination.k8s.io` Lease as a maintenance lock: `create` fails if it already exists, an owner token proves who holds it, a stale lock whose PID is dead, and a takeover with `replace` on the fetched `resourceVersion`, so two rescuers racing each other conflict and only one wins | k8s lab | |
-| **Report across many clusters with deadlines** | A version report (image tag × environment) over three contexts: one healthy, one unreachable, one where RBAC denies access. Parallel jobs, a temp kubeconfig per job, `--request-timeout`, results published by atomic rename, stragglers killed at a deadline. The report must tell "not deployed" (`-`) apart from "couldn't read" (`?`), and a failed `kubectl` must not read as "no Deployments" (`pipefail`) | k8s lab; extra contexts can point at bad endpoints or restricted ServiceAccounts | |
-| **Matching label selectors properly** | A cleanup script that matches pods with jq's `contains()` (a substring match), so `app=cds` also matches the `cds-job-*` pods and deletes them. Fix it with exact `matchLabels` plus `matchExpressions` (`In`, `NotIn`, `Exists`, `DoesNotExist`), or with `kubectl -l` | k8s lab | Could also be a planted defect in *Reviewing AI-written code* |
+| **Quiesce a namespace and put it back exactly** | Done in `exercises/kubernetes/28-maintenance-scripts.yaml` (k8s-428) | | |
+| **Plan, then apply, with a drift guard** | Done in `exercises/kubernetes/28-maintenance-scripts.yaml` (k8s-429) | | |
+| **A lock in the cluster** | Done in `exercises/kubernetes/28-maintenance-scripts.yaml` (k8s-430) | | |
+| **Report across many clusters with deadlines** | Done in `exercises/kubernetes/28-maintenance-scripts.yaml` (k8s-431) | | |
+| **Matching label selectors properly** | Done in `exercises/kubernetes/28-maintenance-scripts.yaml` (k8s-427) | | |
 
 ### Git gaps
 
