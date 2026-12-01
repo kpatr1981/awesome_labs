@@ -1,0 +1,1149 @@
+track: programming
+module: When LLM APIs fail
+profile: docker
+order: 12
+exercises:
+
+- id: prog-148
+  title: "Rate limited: retry with backoff and honour Retry-After"
+  difficulty: 2
+  kind: fix
+  tags: [llm, http, retries, backoff, retry-after, python]
+  tutorial: |
+    **What you're learning.** Which failures of an HTTP API are worth retrying, how long to wait between tries (exponential backoff), and why a `Retry-After` header beats any formula you could come up with.
+
+    ### Whose fault was it?
+
+    | Status | Means | Retry? |
+    |---|---|---|
+    | `429 Too Many Requests` | you're over a rate limit | **yes**, after `Retry-After` seconds if the server says |
+    | `500`, `502`, `503`, `504` | the server or something behind it failed | **yes**, with backoff |
+    | timeout, connection reset | the network or an overloaded server | yes, with backoff |
+    | `400`, `401`, `403`, `404`, `422` | the request is wrong | **never**: it will fail the same way every time |
+
+    Retrying a 400 wastes quota and time; *not* retrying a 503 turns a two-second blip into an outage for your users.
+
+    ### Backoff
+
+    Waiting the same short time after every failure keeps hammering a server that's already struggling. **Exponential backoff** doubles the wait each time, up to a cap:
+
+    ```
+    try 1 ─ fail ─ wait ~1 s ─ try 2 ─ fail ─ wait ~2 s ─ try 3 ─ fail ─ wait ~4 s ─ try 4 ─ ...
+    ```
+
+    When the server sends `Retry-After: N` (seconds), it's telling you exactly when it will take you back. Use that number instead of your own.
+
+    ### Commands you'll use
+
+    ```python
+    import urllib.error, urllib.request, time
+
+    try:
+        urllib.request.urlopen(req, timeout=30)
+    except urllib.error.HTTPError as e:      # 4xx/5xx arrive as an exception
+        print(e.code)                        # 503
+        print(e.headers.get("Retry-After"))  # '2', or None
+    ```
+
+    ```bash
+    llm-mock chat 429:2 503 ok    # the next three requests: rate limited, server error, then fine
+    python3 -c 'import llm; print(llm.chat([{"role": "user", "content": "hi"}]))'
+    llm-mock log
+    ```
+    ```text
+    +  0.00s chat    429:2        -> 429 model=big
+    +  2.01s chat    503          -> 503 model=big
+    +  3.05s chat    ok           -> 200 model=big
+    ```
+
+    ### Common mistakes
+
+    - Catching every exception and retrying: a 400 or a typo in your code gets retried five times.
+    - `time.sleep(1)` forever: no backoff, and `Retry-After` ignored.
+    - Counting retries instead of tries: "5 tries" means the first request plus 4 retries.
+    - Raising the raw `HTTPError` to callers: the bot expects `LLMError` with `.status`.
+
+    ### Check your work
+
+    Script `llm-mock chat 503 500 ok`, call `llm.chat(...)`, and read the gaps in `llm-mock log`: about 1 s, then about 2 s.
+  scenario: |
+    The support bot calls **`chat(messages)`** in **`/lab/llm.py`**, and it fails the moment
+    the model gateway has a bad second. Make `chat` survive it:
+
+    - **Retry** answers `429`, `500`, `502`, `503`, `504`, and network errors/timeouts. Make
+      at most **5 tries** in all, then raise `LLMError` (with `.status` set to the last HTTP
+      status).
+    - After a `429` that carries **`Retry-After: N`**, wait **N seconds** before the next try.
+      Otherwise back off exponentially: about **1 s, 2 s, 4 s, then 4 s** (you may randomise
+      each wait, but never below half of it).
+    - **Don't retry** `400`, `401`, `403` or `404`: raise `LLMError` with that `.status` at
+      once.
+
+    The gateway is a mock at **`http://127.0.0.1:9400`** that misbehaves on request:
+    `llm-mock chat 429:2 503 ok` scripts the next chat answers, `llm-mock log` shows what it
+    received and when, `llm-mock help` lists every behaviour. The check imports
+    **`/lab/llm.py`** and runs hidden tests against the same mock, so keep the function
+    names and arguments.
+  hints:
+    - "`except urllib.error.HTTPError as e:` gives you `e.code` and `e.headers.get(\"Retry-After\")`; other failures (timeouts, resets) are `OSError` or `http.client.HTTPException`."
+    - "A loop `for attempt in range(5):` with `wait = min(4, 1 * 2 ** attempt)` gives 1, 2, 4, 4."
+    - "Re-raise non-retryable statuses as `LLMError(f\"HTTP {e.code}\", e.code)`, and raise the last error after the loop."
+  solution: |
+    ```python
+    RETRYABLE = {429, 500, 502, 503, 504}
+
+    def _backoff(attempt, base=1.0, cap=4.0):
+        d = min(cap, base * 2 ** attempt)
+        return d / 2 + random.uniform(0, d / 2)        # between half and all of it
+
+    def chat(messages, model="big", deadline=None, attempt_timeout=30, attempts=5):
+        last = None
+        for attempt in range(attempts):
+            wait = None
+            try:
+                with _post("/v1/chat/completions", {"model": model, "messages": messages}, attempt_timeout) as r:
+                    return json.load(r)["choices"][0]["message"]["content"]
+            except urllib.error.HTTPError as e:
+                if e.code not in RETRYABLE:
+                    raise LLMError(f"HTTP {e.code}", e.code) from None
+                last = LLMError(f"HTTP {e.code}", e.code)
+                ra = e.headers.get("Retry-After")
+                wait = float(ra) if ra else None
+            except (OSError, http.client.HTTPException) as e:
+                last = LLMError(f"network: {e}")
+            if attempt < attempts - 1:
+                time.sleep(wait if wait is not None else _backoff(attempt))
+        raise last
+    ```
+
+    The full reference client is `/opt/kubelab/llmf/lab/llm_solution.py`.
+  setup: |
+    lf_start
+    lf_give llm.py
+  check: |
+    lf_run <<'PY'
+    M, A = llmf.MSG, llmf.ANSWER
+    def t_retry_after():
+        llmf.setup(chat=["429:2", "ok"])
+        out = llmf.client().chat(M)
+        c = llmf.calls("chat")
+        assert out == A, f"after a 429 the answer should come back, got {out!r}"
+        assert len(c) == 2, f"expected 2 requests (429, then ok), the mock saw {len(c)}"
+        assert llmf.gaps(c)[0] >= 1.9, f"Retry-After: 2 but the retry came after {llmf.gaps(c)[0]} s"
+    def t_backoff_5xx():
+        llmf.setup(chat=["503", "500", "ok"])
+        out = llmf.client().chat(M)
+        g = llmf.gaps(llmf.calls("chat"))
+        assert out == A and len(g) == 2, f"expected 3 requests ending in the answer, saw {len(g) + 1}"
+        assert g[0] >= 0.45, f"first retry after {g[0]} s: wait about 1 s (at least half of it)"
+        assert g[1] >= 0.95, f"second retry after {g[1]} s: wait about 2 s (at least half of it)"
+    def t_429_without_header():
+        llmf.setup(chat=["429", "ok"])
+        out = llmf.client().chat(M)
+        g = llmf.gaps(llmf.calls("chat"))
+        assert out == A and g and g[0] >= 0.45, f"a 429 without Retry-After still needs a backoff (gaps {g})"
+    def t_no_retry_on_400():
+        llmf.setup(chat=["400", "ok"])
+        e = llmf.raises(lambda: llmf.client().chat(M))
+        n = len(llmf.calls("chat"))
+        assert e is not None and getattr(e, "status", None) == 400, f"a 400 must raise LLMError with status 400, got {e!r}"
+        assert n == 1, f"a 400 is the caller's fault: 1 request, not {n}"
+    def t_no_retry_on_401():
+        llmf.setup(chat=["401", "ok"])
+        e = llmf.raises(lambda: llmf.client().chat(M))
+        n = len(llmf.calls("chat"))
+        assert e is not None and n == 1, f"a 401 must raise after 1 request (raised {e!r}, {n} requests)"
+    def t_gives_up_after_5():
+        llmf.setup(chat=["503"] * 10)
+        e = llmf.raises(lambda: llmf.client().chat(M))
+        n = len(llmf.calls("chat"))
+        assert e is not None and getattr(e, "status", None) == 503, f"after the last try, raise LLMError with status 503 (got {e!r})"
+        assert n == 5, f"5 tries in all, the mock saw {n}"
+    llmf.run(globals())
+    PY
+    check_eq "after a 429 with Retry-After: 2, it waits 2 s and returns the answer" "$(lf_res retry_after)" ok
+    check_eq "503 then 500: retries after about 1 s, then about 2 s" "$(lf_res backoff_5xx)" ok
+    check_eq "a 429 without Retry-After still backs off" "$(lf_res 429_without_header)" ok
+    check_eq "a 400 raises LLMError(status=400) after one request" "$(lf_res no_retry_on_400)" ok
+    check_eq "a 401 raises after one request" "$(lf_res no_retry_on_401)" ok
+    check_eq "a gateway that keeps answering 503 gets 5 tries, then LLMError(status=503)" "$(lf_res gives_up_after_5)" ok
+  solve: |
+    cp /opt/kubelab/llmf/lab/llm_solution.py /lab/llm.py
+
+- id: prog-149
+  title: "Thundering herd: add jitter"
+  difficulty: 3
+  kind: fix
+  tags: [llm, retries, jitter, concurrency, python]
+  tutorial: |
+    **What you're learning.** Why many clients that back off by the same formula hit a recovering server all at the same moment, and how **jitter** (a random part in each wait) spreads them out.
+
+    ### The herd
+
+    A gateway blips for one second. Twenty bot workers each get a `503`. Each waits exactly 1 s, as the formula says, and all twenty come back in the **same millisecond**, overload the gateway again, get `503` again, wait exactly 2 s... The backoff is correct and the outage drags on anyway.
+
+    ```
+    no jitter:     ||||||||||||||||||||   (20 retries at t = 1.000 s)
+    with jitter:   |  | ||  |   | || |  |  |   (spread over 0.5–1.0 s)
+    ```
+
+    ### Kinds of jitter
+
+    | Name | Wait for try n (backoff `d = min(cap, base·2ⁿ)`) | Notes |
+    |---|---|---|
+    | none | `d` | the herd |
+    | full | `random(0, d)` | best spread, but sometimes retries almost at once |
+    | **equal** | `d/2 + random(0, d/2)` | never less than half the backoff |
+    | decorrelated | `min(cap, random(base, 3·previous))` | used by AWS SDKs |
+
+    `Retry-After` is different: the server chose that moment. Wait **at least** that long (adding a little extra is fine, waiting less is not).
+
+    ### Commands you'll use
+
+    ```python
+    import random
+    d = min(4.0, 1.0 * 2 ** attempt)
+    time.sleep(d / 2 + random.uniform(0, d / 2))
+    ```
+
+    ```python
+    import threading, llm
+    ts = [threading.Thread(target=llm.chat, args=([{"role": "user", "content": "hi"}],)) for _ in range(20)]
+    [t.start() for t in ts]; [t.join() for t in ts]
+    ```
+    ```bash
+    llm-mock chat $(printf '503 %.0s' {1..20})   # the first 20 requests fail
+    llm-mock log | tail -20                        # when did the retries land?
+    ```
+
+    ### Common mistakes
+
+    - Seeding `random` with a constant: every process draws the same "random" waits.
+    - Jittering `Retry-After` below the server's number.
+    - Full jitter in a lab that asks for at least half the backoff.
+
+    ### Check your work
+
+    Run the 20-thread snippet against twenty 503s and look at the timestamps of requests 21–40 in `llm-mock log`: they should spread over about half a second, not land together.
+  scenario: |
+    The bot runs **20 workers** at once. When the gateway blips, all of them get a `503`
+    together, and with a fixed backoff they all retry in the same instant and knock it over
+    again.
+
+    Change **`chat()`** in **`/lab/llm.py`** so that it still does everything the previous lab
+    asked (5 tries, retry 429/5xx/network errors, no retry on 400/401/403/404, `Retry-After`
+    honoured), and its waits are **randomised**: the first retry comes between **0.5 and 1 s**
+    after the failure (half the backoff at least), the next between 1 and 2 s, and so on.
+    `Retry-After` is still honoured in full.
+
+    The gateway is a mock at **`http://127.0.0.1:9400`** that misbehaves on request:
+    `llm-mock chat 429:2 503 ok` scripts the next chat answers, `llm-mock log` shows what it
+    received and when, `llm-mock help` lists every behaviour. The check imports
+    **`/lab/llm.py`** and runs hidden tests against the same mock, so keep the function
+    names and arguments.
+  hints:
+    - "Equal jitter: `d = min(4, 2 ** attempt); wait = d / 2 + random.uniform(0, d / 2)`."
+    - "Only the backoff gets jitter: when `Retry-After` is present, sleep exactly that."
+    - "If you start from this lab's `/lab/llm.py`, the retry loop from the previous lab is needed too."
+  solution: |
+    ```python
+    def _backoff(attempt, base=1.0, cap=4.0):
+        d = min(cap, base * 2 ** attempt)
+        return d / 2 + random.uniform(0, d / 2)          # equal jitter: [d/2, d]
+
+    # in chat(): Retry-After wins, otherwise the jittered backoff
+    time.sleep(wait if wait is not None else _backoff(attempt))
+    ```
+
+    With the previous lab's retry loop around it (the full client is in
+    `/opt/kubelab/llmf/lab/llm_solution.py`).
+  setup: |
+    lf_start
+    lf_give llm.py
+  check: |
+    lf_run <<'PY'
+    import threading
+    def t_herd():
+        llmf.setup(chat=["503"] * 20)
+        m = llmf.client(); res = []
+        def go():
+            try: res.append(m.chat(llmf.MSG))
+            except Exception as e: res.append(e)
+        th = [threading.Thread(target=go) for _ in range(20)]
+        [t.start() for t in th]; [t.join() for t in th]
+        c = llmf.calls("chat")
+        ok = sum(1 for r in res if r == llmf.ANSWER)
+        assert ok == 20, f"all 20 callers should get the answer, {ok} did"
+        first = [r["t"] for r in c[:20]]; retry = [r["t"] for r in c[20:40]]
+        spread = round(max(retry) - min(retry), 2)
+        assert len(retry) == 20, f"expected 20 retries, saw {len(retry)}"
+        assert spread >= 0.2, f"the 20 retries arrived within {spread} s of each other: add jitter"
+        early = min(retry) - min(first)
+        assert early >= 0.45, f"the first retry came {round(early, 2)} s after the first failure: wait at least half the backoff"
+    def t_retry_after_still_wins():
+        llmf.setup(chat=["429:2", "ok"])
+        llmf.client().chat(llmf.MSG)
+        g = llmf.gaps(llmf.calls("chat"))
+        assert g and g[0] >= 1.9, f"Retry-After: 2 must still be honoured exactly, not jittered below it (gap {g})"
+    llmf.run(globals())
+    PY
+    check_eq "20 callers that all got a 503: every one gets the answer, and their retries are spread out (jitter)" "$(lf_res herd)" ok
+    check_eq "Retry-After: 2 is still honoured in full" "$(lf_res retry_after_still_wins)" ok
+  solve: |
+    cp /opt/kubelab/llmf/lab/llm_solution.py /lab/llm.py
+
+- id: prog-150
+  title: "Deadlines, not just timeouts"
+  difficulty: 3
+  kind: fix
+  tags: [llm, deadlines, timeouts, retries, python]
+  tutorial: |
+    **What you're learning.** The difference between a **timeout** (how long one try may take) and a **deadline** (when the whole operation must be finished, retries included), and how to keep every wait inside the deadline.
+
+    ### Why timeouts aren't enough
+
+    The bot answers a customer within 10 seconds or not at all. A 30 s socket timeout times five tries with backoff is **two and a half minutes** of the customer staring at a spinner. What the caller really has is a **budget**:
+
+    ```
+    deadline = now + 10 s
+    try 1 ──(timeout = min(attempt_timeout, time left))──► hangs ─► gave up at 2 s
+    wait 1 s (only if it fits)
+    try 2 ──(timeout = min(attempt_timeout, time left))──► answer at 3.4 s ✓
+    ```
+
+    Rules that follow from it:
+
+    - Each try's timeout is `min(attempt_timeout, time left)`.
+    - Before sleeping, check the wait fits: if `Retry-After: 20` and 5 s are left, **give up now**. Sleeping 5 s just to fail is worse.
+    - Use `time.monotonic()` for budgets. Wall-clock time (`time.time()`) can jump.
+    - Raise a distinct error (`DeadlineExceeded`) so the caller can tell "slow" from "broken".
+
+    ### Commands you'll use
+
+    ```python
+    end = time.monotonic() + deadline
+    left = end - time.monotonic()
+    urllib.request.urlopen(req, timeout=min(attempt_timeout, left))   # also bounds each read
+    ```
+    ```bash
+    llm-mock chat hang:30 ok          # the first try says nothing for 30 s
+    python3 -c 'import llm; print(llm.chat([{"role":"user","content":"hi"}], deadline=10, attempt_timeout=2))'
+    ```
+
+    ### Common mistakes
+
+    - A deadline that only covers the first try.
+    - Sleeping through the deadline, then noticing.
+    - `deadline` as an absolute time in one function and a duration in another: here it's **seconds from now**.
+
+    ### Check your work
+
+    `llm-mock chat 429:20 ok` and `chat(..., deadline=5)` should fail in well under a second with `DeadlineExceeded`.
+  scenario: |
+    **`chat(messages, model="big", deadline=None, attempt_timeout=30)`** in **`/lab/llm.py`**
+    must keep the retry rules from the previous labs (5 tries; retry 429, 5xx and network
+    errors; no retry on 400/401/403/404; `Retry-After`; backoff about 1, 2, 4 s) and also:
+
+    - Give each try at most **`attempt_timeout`** seconds.
+    - When **`deadline`** (seconds from the call) is set, never run past it: each try gets at
+      most the time that's left, and if the next wait (backoff or `Retry-After`) wouldn't
+      finish before the deadline, raise **`DeadlineExceeded`** immediately instead of sleeping.
+      Running out of time during a try raises `DeadlineExceeded` too.
+
+    The gateway is a mock at **`http://127.0.0.1:9400`** that misbehaves on request:
+    `llm-mock chat 429:2 503 ok` scripts the next chat answers, `llm-mock log` shows what it
+    received and when, `llm-mock help` lists every behaviour. The check imports
+    **`/lab/llm.py`** and runs hidden tests against the same mock, so keep the function
+    names and arguments.
+  hints:
+    - "`end = time.monotonic() + deadline`; before each try `left = end - time.monotonic()`, and `timeout = min(attempt_timeout, left)`."
+    - "Before sleeping: `if wait >= end - time.monotonic(): raise DeadlineExceeded(...)`."
+    - "`DeadlineExceeded` is already defined in `llm.py` (a subclass of `LLMError`)."
+  solution: |
+    ```python
+    def chat(messages, model="big", deadline=None, attempt_timeout=30, attempts=5):
+        end = time.monotonic() + deadline if deadline else None
+        last = None
+        for attempt in range(attempts):
+            timeout = attempt_timeout
+            if end is not None:
+                left = end - time.monotonic()
+                if left <= 0:
+                    raise DeadlineExceeded("out of time")
+                timeout = min(timeout, left)
+            wait = None
+            try:
+                return _chat_once(messages, model, timeout)
+            except urllib.error.HTTPError as e:
+                if e.code not in RETRYABLE:
+                    raise LLMError(f"HTTP {e.code}", e.code) from None
+                last, wait = LLMError(f"HTTP {e.code}", e.code), _retry_after(e)
+            except (OSError, http.client.HTTPException) as e:
+                last = LLMError(f"network: {e}")
+            if attempt == attempts - 1:
+                break
+            wait = wait if wait is not None else _backoff(attempt)
+            if end is not None and wait >= end - time.monotonic():
+                raise DeadlineExceeded(f"the next try would start after the deadline")
+            time.sleep(wait)
+        raise last
+    ```
+  setup: |
+    lf_start
+    lf_give llm.py
+  check: |
+    lf_run <<'PY'
+    M, A = llmf.MSG, llmf.ANSWER
+    def t_hang_within_deadline():
+        llmf.setup(chat=["hang:30"] * 5)
+        with llmf.Timer() as t:
+            e = llmf.raises(lambda: llmf.client().chat(M, deadline=3))
+        assert e is not None, "a gateway that never answers must end in an error"
+        assert t.secs <= 3.8, f"deadline=3 but chat() took {t.secs:.1f} s"
+        assert type(e).__name__ == "DeadlineExceeded", f"raise DeadlineExceeded, not {type(e).__name__}"
+    def t_retry_after_beyond_deadline():
+        llmf.setup(chat=["429:20", "ok"])
+        with llmf.Timer() as t:
+            e = llmf.raises(lambda: llmf.client().chat(M, deadline=5))
+        n = len(llmf.calls("chat"))
+        assert type(e).__name__ == "DeadlineExceeded", f"Retry-After: 20 with 5 s left: raise DeadlineExceeded at once (got {e!r})"
+        assert t.secs < 1.5 and n == 1, f"don't sleep first: took {t.secs:.1f} s, {n} requests"
+    def t_attempt_timeout():
+        llmf.setup(chat=["hang:8", "ok"])
+        with llmf.Timer() as t:
+            out = llmf.client().chat(M, deadline=10, attempt_timeout=2)
+        assert out == A, f"after a hung attempt the retry should answer, got {out!r}"
+        assert t.secs < 6, f"attempt_timeout=2: the hung try should be dropped after 2 s (took {t.secs:.1f} s)"
+    def t_still_retries():
+        llmf.setup(chat=["503", "ok"])
+        assert llmf.client().chat(M, deadline=10) == A, "with time left, a 503 is retried"
+    llmf.run(globals())
+    PY
+    check_eq "a gateway that never answers: DeadlineExceeded within deadline=3" "$(lf_res hang_within_deadline)" ok
+    check_eq "Retry-After: 20 with 5 s left: DeadlineExceeded at once, without sleeping" "$(lf_res retry_after_beyond_deadline)" ok
+    check_eq "attempt_timeout=2 drops a hung try after 2 s and the retry answers" "$(lf_res attempt_timeout)" ok
+    check_eq "with time left, a 503 is still retried" "$(lf_res still_retries)" ok
+  solve: |
+    cp /opt/kubelab/llmf/lab/llm_solution.py /lab/llm.py
+
+- id: prog-151
+  title: "A stream that stops mid-answer"
+  difficulty: 3
+  kind: fix
+  tags: [llm, streaming, sse, timeouts, python]
+  tutorial: |
+    **What you're learning.** How streamed LLM answers (server-sent events) arrive, the three ways a stream fails half-way, and why a client must never hand a partial answer to its caller as if it were complete.
+
+    ### Server-sent events
+
+    With `"stream": true` the answer arrives as lines of `data: {json}`, one chunk of text each, and ends with a sentinel:
+
+    ```text
+    data: {"choices":[{"delta":{"content":"Your "}}]}
+
+    data: {"choices":[{"delta":{"content":"order "}}]}
+
+    data: {"choices":[{"delta":{"content":"shipped."}}]}
+
+    data: [DONE]
+    ```
+
+    `[DONE]` is the only proof the answer is complete. If the connection closes before it, you have **part** of an answer, and "Your order" is a very different message from "Your order was cancelled".
+
+    ### Three ways it breaks
+
+    | Failure | What you see | Detect it with |
+    |---|---|---|
+    | connection dropped | the line loop just ends | no `[DONE]` seen |
+    | first token never comes | `urlopen` returns, the first read blocks | a read timeout |
+    | stream stalls half-way | reads block between chunks | the same read timeout |
+
+    `urlopen(req, timeout=N)` sets a timeout on the socket, so it applies to **each read**: an idle timeout. That covers both a slow first token and a stall.
+
+    ### Commands you'll use
+
+    ```python
+    with urllib.request.urlopen(req, timeout=idle_timeout) as r:
+        for raw in r:                         # one line at a time; each read waits <= idle_timeout
+            line = raw.decode().strip()
+            if line == "data: [DONE]":
+                ...
+    ```
+    ```bash
+    llm-mock chat cut:3 ok            # 3 chunks, then the connection drops; then a good stream
+    llm-mock chat stall:4:20 ok       # 4 chunks, 20 s of silence, ...
+    ```
+
+    ### Common mistakes
+
+    - Returning whatever arrived when the loop ends.
+    - A timeout only on connecting, so a stalled stream hangs forever.
+    - Retrying but appending the new stream to the old partial text: the answer starts twice.
+    - Catching `socket.timeout` but not `ConnectionResetError` or `http.client.IncompleteRead`.
+
+    ### Check your work
+
+    `llm-mock chat cut:3 ok`, then `llm.stream_chat(...)` returns the whole sentence, and `llm-mock log` shows two requests.
+  scenario: |
+    **`stream_chat(messages, model="big", idle_timeout=5)`** in **`/lab/llm.py`** streams the
+    answer and returns its whole text. Today it returns half an answer when the stream breaks.
+
+    - An answer is complete only when **`data: [DONE]`** arrives. A stream that ends before
+      it, or that goes quiet for **`idle_timeout`** seconds (no first chunk, or a pause
+      between chunks), is thrown away and asked again from the start.
+    - At most **3 tries**; then raise `LLMError`. **Never** return a partial answer.
+    - Keep sending `"stream": true`. Retry `429`/`5xx` too; raise `LLMError` at once on
+      `400`/`401`/`403`/`404`.
+
+    The gateway is a mock at **`http://127.0.0.1:9400`** that misbehaves on request:
+    `llm-mock chat 429:2 503 ok` scripts the next chat answers, `llm-mock log` shows what it
+    received and when, `llm-mock help` lists every behaviour. The check imports
+    **`/lab/llm.py`** and runs hidden tests against the same mock, so keep the function
+    names and arguments.
+  hints:
+    - "`urlopen(req, timeout=idle_timeout)`: the timeout applies to every read, so it catches both a slow first token and a stall."
+    - "Track `done = False`; set it on `data: [DONE]`; after the loop, only `return \"\".join(parts)` if `done`."
+    - "Start each try with a fresh `parts = []`, and catch `OSError`, `http.client.HTTPException` and `ValueError` (bad JSON) as a broken stream."
+  solution: |
+    ```python
+    def stream_chat(messages, model="big", idle_timeout=5, attempts=3):
+        last = None
+        for attempt in range(attempts):
+            parts, done = [], False
+            try:
+                with _post("/v1/chat/completions", {"model": model, "messages": messages, "stream": True},
+                           timeout=idle_timeout) as r:
+                    for line in r:
+                        line = line.decode().strip()
+                        if not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            done = True
+                            break
+                        parts.append(json.loads(data)["choices"][0]["delta"].get("content") or "")
+                if done:
+                    return "".join(parts)
+                last = LLMError("the stream ended before [DONE]")
+            except urllib.error.HTTPError as e:
+                if e.code not in RETRYABLE:
+                    raise LLMError(f"HTTP {e.code}", e.code) from None
+                last = LLMError(f"HTTP {e.code}", e.code)
+            except (OSError, http.client.HTTPException, ValueError) as e:
+                last = LLMError(f"stream broken: {e}")
+            if attempt < attempts - 1:
+                time.sleep(_backoff(attempt, base=0.2, cap=1.0))
+        raise last
+    ```
+  setup: |
+    lf_start
+    lf_give llm.py
+  check: |
+    lf_run <<'PY'
+    M, A = llmf.MSG, llmf.ANSWER
+    def t_cut_stream():
+        llmf.setup(chat=["cut:3", "ok"])
+        out = llmf.client().stream_chat(M)
+        n = len(llmf.calls("chat"))
+        assert out == A, f"a stream cut after 3 words must be asked again: got {out!r}"
+        assert n == 2, f"expected 2 requests, saw {n}"
+    def t_slow_first_token():
+        llmf.setup(chat=["slow_first:15", "ok"])
+        with llmf.Timer() as t:
+            out = llmf.client().stream_chat(M, idle_timeout=2)
+        assert out == A, f"got {out!r}"
+        assert t.secs < 6, f"idle_timeout=2: give up on the silent stream after 2 s (took {t.secs:.1f} s)"
+    def t_stall_mid_stream():
+        llmf.setup(chat=["stall:4:20", "ok"])
+        with llmf.Timer() as t:
+            out = llmf.client().stream_chat(M, idle_timeout=2)
+        assert out == A, f"a stream that goes quiet half-way must be asked again, got {out!r}"
+        assert t.secs < 7, f"took {t.secs:.1f} s"
+    def t_never_partial():
+        llmf.setup(chat=["cut:2"] * 10)
+        r = []
+        e = llmf.raises(lambda: r.append(llmf.client().stream_chat(M)))
+        n = len(llmf.calls("chat"))
+        assert e is not None, f"every stream broke: raise, don't return {r[0]!r}" if r else "raise"
+        assert n == 3, f"3 tries in all, saw {n}"
+    def t_streams_at_all():
+        llmf.setup()
+        llmf.client().stream_chat(M)
+        c = llmf.calls("chat")
+        assert c and c[0]["stream"], "stream_chat must send \"stream\": true"
+    llmf.run(globals())
+    PY
+    check_eq "a stream cut after 3 words is asked again and the full answer returned" "$(lf_res cut_stream)" ok
+    check_eq "no first token within idle_timeout=2: dropped and asked again" "$(lf_res slow_first_token)" ok
+    check_eq "a stream that goes quiet half-way is dropped and asked again" "$(lf_res stall_mid_stream)" ok
+    check_eq "streams that always break: 3 tries, then an error, never a partial answer" "$(lf_res never_partial)" ok
+    check_eq "it still streams (stream set to true)" "$(lf_res streams_at_all)" ok
+  solve: |
+    cp /opt/kubelab/llmf/lab/llm_solution.py /lab/llm.py
+
+- id: prog-152
+  title: "Don't do it twice: idempotency keys for tools"
+  difficulty: 3
+  kind: fix
+  tags: [llm, agents, tools, idempotency, retries, python]
+  tutorial: |
+    **What you're learning.** Why retrying a request that **changes something** can do it twice, and how an **idempotency key** lets the server recognise a retry: the same key means "this is the same operation, you may already have done it".
+
+    ### The double ticket
+
+    The agent's `create_ticket` tool times out after 2 s and retries. But a timeout doesn't mean "nothing happened": maybe the tracker created the ticket and was slow to say so. The retry creates a **second** ticket, and with notifications, payments or refunds this is a real incident.
+
+    ```
+    try 1 ─► tracker creates T-1001 ─► answer arrives after 5 s ─► client gave up at 2 s
+    try 2 ─► tracker creates T-1002 ─► 201                         ✗ two tickets
+    ```
+
+    With a key:
+
+    ```
+    key = 4f1c…   (made once, before the first try)
+    try 1 ─► Idempotency-Key: 4f1c… ─► T-1001 created, answer late
+    try 2 ─► Idempotency-Key: 4f1c… ─► "seen it": 200 T-1001      ✓ one ticket
+    ```
+
+    The key belongs to the **operation**, not to the content. Two different calls that happen to have the same summary are two tickets, so don't derive the key from a hash of the body.
+
+    ### Commands you'll use
+
+    ```python
+    key = str(uuid.uuid4())                         # once per operation
+    for attempt in range(4):
+        urlopen(Request(url, data=body, headers={"Idempotency-Key": key}, method="POST"), timeout=2)
+    ```
+    ```bash
+    llm-mock tickets slow_ok:5 ok      # first try: created, answered after 5 s; then normal
+    llm-mock log
+    ```
+    ```text
+    +  0.00s tickets slow_ok:5    -> 201 key=4f1c0a2e effect id=T-1001
+    +  2.51s tickets ok           -> 200 key=4f1c0a2e
+    ```
+
+    ### Common mistakes
+
+    - A new `uuid4()` inside the retry loop: every try is a new operation.
+    - A key computed from the summary: two genuine tickets collapse into one.
+    - Treating a timeout as "not done" and not retrying at all: then the bot reports a failure for a ticket that exists.
+
+    ### Check your work
+
+    `llm-mock tickets slow_ok:5 ok`, then `llm.create_ticket("printer on fire")`: `llm-mock log` shows one `effect` line and both tries with the same key.
+  scenario: |
+    The bot's tools **`create_ticket(summary)`** and **`notify(team, text)`** in
+    **`/lab/llm.py`** retry on timeouts, and the on-call team now gets two tickets and two
+    pages for one incident.
+
+    Make both safe to retry:
+
+    - Each call is **one operation** with **one `Idempotency-Key`**, sent on every try of it.
+      Two separate calls are two operations, even with identical arguments.
+    - Each try times out after **2 s**; retry timeouts, network errors and `5xx` up to **4
+      tries** (about 0.5 s apart), then raise `LLMError`. Raise at once on `4xx`.
+    - `create_ticket` returns the ticket's `id`; `notify` returns the notification's `id`.
+
+    The gateway is a mock at **`http://127.0.0.1:9400`** that misbehaves on request:
+    `llm-mock chat 429:2 503 ok` scripts the next chat answers, `llm-mock log` shows what it
+    received and when, `llm-mock help` lists every behaviour. The check imports
+    **`/lab/llm.py`** and runs hidden tests against the same mock, so keep the function
+    names and arguments.
+  hints:
+    - "Move `uuid.uuid4()` out of the loop: one key per call of `create_ticket`."
+    - "One helper `_tool(path, body)` can serve both tools: key, 4 tries, 2 s timeout, 0.5 s between."
+    - "The tracker answers a repeated key with `200` and the first ticket, so the retry's answer is the id to return."
+  solution: |
+    ```python
+    def _tool(path, body, attempts=4, timeout=2.0):
+        key = str(uuid.uuid4())                    # ONE key for the whole operation
+        last = None
+        for attempt in range(attempts):
+            try:
+                with _post(path, body, timeout, {"Idempotency-Key": key}) as r:
+                    return json.load(r)
+            except urllib.error.HTTPError as e:
+                if e.code not in RETRYABLE:
+                    raise LLMError(f"HTTP {e.code}", e.code) from None
+                last = LLMError(f"HTTP {e.code}", e.code)
+            except (OSError, http.client.HTTPException) as e:
+                last = LLMError(f"network: {e}")
+            if attempt < attempts - 1:
+                time.sleep(0.5)
+        raise last
+
+    def create_ticket(summary, deadline=None):
+        return _tool("/tickets", {"summary": summary})["id"]
+
+    def notify(team, text, deadline=None):
+        return _tool("/notify", {"team": team, "text": text})["id"]
+    ```
+  setup: |
+    lf_start
+    lf_give llm.py
+  check: |
+    lf_run <<'PY'
+    def t_slow_answer_one_ticket():
+        llmf.setup(tickets=["slow_ok:5", "ok"])
+        tid = llmf.client().create_ticket("printer on fire")
+        eff, c = llmf.effects("tickets"), llmf.calls("tickets")
+        assert len(eff) == 1, f"the first try created a ticket but answered late: expected 1 ticket, the tracker has {len(eff)}"
+        assert tid == eff[0]["id"], f"return the ticket that exists ({eff[0]['id']}), not {tid}"
+        assert len({r['key'] for r in c}) == 1 and c[0]["key"], "every retry must carry the same Idempotency-Key"
+    def t_error_after_effect():
+        llmf.setup(tickets=["fail_after", "ok"])
+        tid = llmf.client().create_ticket("disk full")
+        eff = llmf.effects("tickets")
+        assert len(eff) == 1 and tid == eff[0]["id"], f"a 500 after the ticket was made: still 1 ticket (has {len(eff)}), returned {tid}"
+    def t_two_real_tickets():
+        llmf.setup()
+        m = llmf.client()
+        a, b = m.create_ticket("same words"), m.create_ticket("same words")
+        eff = llmf.effects("tickets")
+        assert len(eff) == 2 and a != b, "two calls are two tickets, even with the same summary: the key is per operation, not per text"
+    def t_notify_once():
+        llmf.setup(notify=["slow_ok:5", "ok"])
+        llmf.client().notify("oncall", "T-1: disk full")
+        n = len(llmf.effects("notify"))
+        assert n == 1, f"notify retried after a late answer: the team got {n} messages"
+    def t_gives_up():
+        llmf.setup(tickets=["503"] * 10)
+        e = llmf.raises(lambda: llmf.client().create_ticket("x"))
+        assert e is not None, "a tracker that is down must end in an error"
+    llmf.run(globals())
+    PY
+    check_eq "the tracker created the ticket but answered late: still one ticket, and its id returned" "$(lf_res slow_answer_one_ticket)" ok
+    check_eq "a 500 after the ticket was created: still one ticket" "$(lf_res error_after_effect)" ok
+    check_eq "two calls with the same summary are two tickets" "$(lf_res two_real_tickets)" ok
+    check_eq "notify() retried after a late answer: the team hears once" "$(lf_res notify_once)" ok
+    check_eq "a tracker that stays down ends in an error" "$(lf_res gives_up)" ok
+  solve: |
+    cp /opt/kubelab/llmf/lab/llm_solution.py /lab/llm.py
+
+- id: prog-153
+  title: "Circuit breaker: stop hammering a dead gateway"
+  difficulty: 3
+  kind: build
+  tags: [llm, circuit-breaker, resilience, python]
+  tutorial: |
+    **What you're learning.** The **circuit breaker** pattern: after enough failures in a row, stop calling a service for a while and fail immediately, then let one trial request decide whether it's back.
+
+    ### Why
+
+    When the gateway is down, every bot worker still sends requests, waits for timeouts and retries. That wastes your threads, delays every answer, and the flood keeps the gateway down when it tries to restart. Failing fast for a few seconds is better for everyone.
+
+    ### Three states
+
+    ```
+              N failures in a row
+     CLOSED ───────────────────────► OPEN ──── calls raise CircuitOpen at once
+       ▲                              │
+       │ trial succeeds               │ cooldown passed
+       │                              ▼
+       └──────────────────────── HALF-OPEN ─── one trial request goes through
+                trial fails ──► back to OPEN (cooldown starts again)
+    ```
+
+    - **Closed**: normal. Count failures **in a row**; a success resets the count.
+    - **Open**: don't call the service at all.
+    - **Half-open**: after the cooldown, let **one** request through. Other callers still fail fast while it runs.
+
+    Only failures that say the *service* is unhealthy count: 5xx, 429, timeouts. A 400 means your request was wrong, and opening the circuit for it would block everyone else's good requests.
+
+    ### Commands you'll use
+
+    ```python
+    class Breaker:
+        def __init__(self):
+            self.state, self.failures, self.opened_at = "closed", 0, 0.0
+            self.lock = threading.Lock()          # workers share one breaker
+    ```
+    ```bash
+    llm-mock chat $(printf '503 %.0s' {1..10}) ok
+    python3 - <<'EOF'
+    import llm, time
+    c = llm.Client(failure_threshold=5, cooldown=3)
+    for i in range(8):
+        try: c.chat([{"role": "user", "content": "hi"}])
+        except Exception as e: print(i, type(e).__name__)
+    EOF
+    llm-mock log | wc -l      # 5: calls 6-8 never left the process
+    ```
+
+    ### Common mistakes
+
+    - Counting all failures ever instead of failures in a row.
+    - Letting every waiting caller through when the cooldown ends (that's the herd again).
+    - Counting 400s.
+    - Retrying inside the breaker so one "failure" is five requests: here each `Client.chat` call is **one** request.
+
+    ### Check your work
+
+    Run the snippet above: five `LLMError`s, then `CircuitOpen`s, and `llm-mock log` shows only five requests.
+  scenario: |
+    Write the circuit breaker in class **`Client`** in **`/lab/llm.py`**:
+    **`Client(failure_threshold=5, cooldown=10, model="big")`** and **`.chat(messages)`**.
+
+    - Each `.chat()` makes **one** request (no retries) and returns the answer, or raises
+      `LLMError` (with `.status`).
+    - After **`failure_threshold`** server-side failures **in a row** (`429`, `5xx`, timeouts,
+      network errors), the circuit **opens**: `.chat()` raises **`CircuitOpen`** immediately,
+      without contacting the gateway, for **`cooldown`** seconds. A success resets the count.
+    - After the cooldown, exactly **one** trial request goes through (others still get
+      `CircuitOpen`). If it succeeds the circuit closes; if it fails it opens again for
+      another cooldown.
+    - `400`, `401`, `403` and `404` are raised as `LLMError` but **never count** as failures.
+
+    The gateway is a mock at **`http://127.0.0.1:9400`** that misbehaves on request:
+    `llm-mock chat 429:2 503 ok` scripts the next chat answers, `llm-mock log` shows what it
+    received and when, `llm-mock help` lists every behaviour. The check imports
+    **`/lab/llm.py`** and runs hidden tests against the same mock, so keep the function
+    names and arguments.
+  hints:
+    - "Keep `state`, `failures` and `opened_at` on the instance, behind a `threading.Lock`."
+    - "At the top of `chat`: if open and `time.monotonic() - opened_at < cooldown`, raise `CircuitOpen`; if open and the cooldown passed, switch to half-open and remember this call is the trial."
+    - "Call the gateway with one try (`chat(messages, model=self.model, attempts=1)` if your `chat` has that argument), then update the state from the result."
+  solution: |
+    ```python
+    class Client:
+        def __init__(self, failure_threshold=5, cooldown=10, model="big"):
+            self.threshold, self.cooldown, self.model = failure_threshold, cooldown, model
+            self.state, self.failures, self.opened_at = "closed", 0, 0.0
+            self.lock = threading.Lock()
+
+        def chat(self, messages):
+            with self.lock:
+                trial = False
+                if self.state == "open":
+                    if time.monotonic() - self.opened_at < self.cooldown:
+                        raise CircuitOpen("circuit open")
+                    self.state, trial = "half_open", True
+                elif self.state == "half_open":
+                    raise CircuitOpen("a trial request is already running")
+            try:
+                text = chat(messages, model=self.model, attempts=1)
+            except LLMError as e:
+                with self.lock:
+                    if e.status in (400, 401, 404):        # the caller's fault
+                        if trial:
+                            self.state, self.failures = "closed", 0
+                        raise
+                    self.failures += 1
+                    if trial or self.failures >= self.threshold:
+                        self.state, self.opened_at, self.failures = "open", time.monotonic(), 0
+                raise
+            with self.lock:
+                self.state, self.failures = "closed", 0
+            return text
+    ```
+  setup: |
+    lf_start
+    lf_give llm.py
+  check: |
+    lf_run <<'PY'
+    import time
+    M, A = llmf.MSG, llmf.ANSWER
+    def opened(c, n=5):
+        for _ in range(n):
+            llmf.raises(lambda: c.chat(M))
+    def t_opens_after_5():
+        llmf.setup(chat=["503"] * 100)
+        c = llmf.client().Client(failure_threshold=5, cooldown=30)
+        opened(c)
+        before = len(llmf.calls("chat"))
+        with llmf.Timer() as t:
+            errs = [llmf.raises(lambda: c.chat(M)) for _ in range(10)]
+        after = len(llmf.calls("chat"))
+        assert before == 5, f"5 failures should be 5 requests, saw {before}"
+        assert after == before, f"once open, calls must not reach the gateway: {after - before} more requests"
+        assert all(type(e).__name__ == "CircuitOpen" for e in errs), f"raise CircuitOpen while open, got {type(errs[0]).__name__}"
+        assert t.secs < 1, f"failing fast means fast: 10 calls took {t.secs:.1f} s"
+    def t_half_open_success_closes():
+        llmf.setup(chat=["503"] * 5)
+        c = llmf.client().Client(failure_threshold=5, cooldown=2)
+        opened(c); time.sleep(2.2)
+        out = c.chat(M)
+        assert out == A, f"after the cooldown one trial goes through and succeeds, got {out!r}"
+        assert c.chat(M) == A and len(llmf.calls("chat")) == 7, "after a good trial the circuit is closed again"
+    def t_half_open_failure_reopens():
+        llmf.setup(chat=["503"] * 100)
+        c = llmf.client().Client(failure_threshold=5, cooldown=2)
+        opened(c); time.sleep(2.2)
+        llmf.raises(lambda: c.chat(M))
+        n = len(llmf.calls("chat"))
+        e = llmf.raises(lambda: c.chat(M))
+        assert n == 6, f"one trial request after the cooldown, saw {n - 5}"
+        assert type(e).__name__ == "CircuitOpen" and len(llmf.calls("chat")) == 6, "a failed trial opens the circuit again"
+    def t_success_resets_count():
+        llmf.setup(chat=["503"] * 4 + ["ok"] + ["503"] * 4 + ["ok"])
+        c = llmf.client().Client(failure_threshold=5, cooldown=30)
+        for _ in range(10):
+            llmf.raises(lambda: c.chat(M))
+        assert len(llmf.calls("chat")) == 10, "4 failures, a success, 4 failures: never 5 in a row, so never open"
+    def t_caller_errors_dont_count():
+        llmf.setup(chat=["400"] * 10)
+        c = llmf.client().Client(failure_threshold=5, cooldown=30)
+        errs = [llmf.raises(lambda: c.chat(M)) for _ in range(7)]
+        assert len(llmf.calls("chat")) == 7 and not any(type(e).__name__ == "CircuitOpen" for e in errs), \
+            "400s are the caller's fault: they must not open the circuit"
+    llmf.run(globals())
+    PY
+    check_eq "after 5 failures in a row, calls raise CircuitOpen at once without reaching the gateway" "$(lf_res opens_after_5)" ok
+    check_eq "after the cooldown one trial goes through; success closes the circuit" "$(lf_res half_open_success_closes)" ok
+    check_eq "a failed trial opens it again without another request" "$(lf_res half_open_failure_reopens)" ok
+    check_eq "a success in between resets the count (4 fail, 1 ok, 4 fail: never opens)" "$(lf_res success_resets_count)" ok
+    check_eq "400s are the caller's fault and never open the circuit" "$(lf_res caller_errors_dont_count)" ok
+  solve: |
+    cp /opt/kubelab/llmf/lab/llm_solution.py /lab/llm.py
+
+- id: prog-154
+  title: "Fall back to the small model"
+  difficulty: 3
+  kind: fix
+  tags: [llm, fallback, retry-after, python]
+  tutorial: |
+    **What you're learning.** How to fall back from an overloaded or failing model to a cheaper one, and when **not** to: errors that would fail on any model, and rate limits that end sooner than a fallback would take.
+
+    ### When falling back helps
+
+    | big answers | Fall back? | Why |
+    |---|---|---|
+    | `503`, `502`, `500`, timeout | **yes**, after a couple of tries | big is unhealthy; small is a separate deployment |
+    | `429` with `Retry-After: 30` | **yes, now** | waiting 30 s is worse than a slightly weaker answer |
+    | `429` with `Retry-After: 1` | no, wait 1 s and retry big | a short pause costs less than a worse answer |
+    | `400` (prompt too long, bad JSON) | **no** | the same request fails on small too, and now you've paid twice |
+    | `401` | no | your key is wrong everywhere |
+
+    Say which model answered, so the caller can log it, label the answer, or skip things only the big model does well.
+
+    ### Commands you'll use
+
+    ```python
+    def chat_with_fallback(messages, primary="big", fallback="small", max_wait=5):
+        ...
+        return text, "small"
+    ```
+    ```bash
+    llm-mock chat big=503,503 small=          # big fails twice, small is fine
+    llm-mock chat big=429:30 small=           # big is rate limited for 30 s
+    llm-mock log
+    ```
+    ```text
+    +  0.00s chat    503          -> 503 model=big
+    +  0.61s chat    503          -> 503 model=big
+    +  0.62s chat    ok           -> 200 model=small
+    ```
+
+    ### Common mistakes
+
+    - Falling back on every exception, including a 400 that's your own fault.
+    - Sleeping through a long `Retry-After` before falling back.
+    - Losing track of which model answered.
+
+    ### Check your work
+
+    `llm-mock chat big=429:30 small=` and `chat_with_fallback(...)` returns `(..., "small")` in well under a second.
+  scenario: |
+    Write **`chat_with_fallback(messages, primary="big", fallback="small", max_wait=5)`** in
+    **`/lab/llm.py`**. It returns **`(text, model_that_answered)`**:
+
+    - Try **`primary`** up to **2 times**. Between them, wait the `Retry-After` if there is
+      one, otherwise a short backoff (about 0.5 s).
+    - If the primary answers `429`/`5xx` or times out on both tries, ask **`fallback`** (up
+      to 3 tries, retrying 429/5xx as before) and return its answer.
+    - If a `429` says **`Retry-After`** longer than **`max_wait`** seconds, don't wait: go to
+      the fallback at once.
+    - A `400`, `401`, `403` or `404` from the primary is raised as `LLMError` with that
+      `.status`; the fallback is not asked.
+
+    The gateway is a mock at **`http://127.0.0.1:9400`** that misbehaves on request:
+    `llm-mock chat 429:2 503 ok` scripts the next chat answers, `llm-mock log` shows what it
+    received and when, `llm-mock help` lists every behaviour. The check imports
+    **`/lab/llm.py`** and runs hidden tests against the same mock, so keep the function
+    names and arguments.
+  hints:
+    - "Write a one-try helper that returns the text or raises the `HTTPError`, and loop twice over it for the primary."
+    - "On a 429, read `Retry-After`: more than `max_wait` \u2192 `break` out of the loop and go to the fallback."
+    - "For the fallback, your `chat(messages, model=fallback, attempts=3)` from the earlier labs does the job."
+  solution: |
+    ```python
+    def chat_with_fallback(messages, primary="big", fallback="small", max_wait=5):
+        for attempt in range(2):
+            wait = None
+            try:
+                return _chat_once(messages, primary, 10), primary
+            except urllib.error.HTTPError as e:
+                if e.code not in RETRYABLE:
+                    raise LLMError(f"HTTP {e.code}", e.code) from None
+                wait = _retry_after(e)
+                if wait is not None and wait > max_wait:
+                    break                                  # not worth waiting: fall back now
+            except (OSError, http.client.HTTPException):
+                pass
+            if attempt == 0:
+                time.sleep(wait if wait is not None else _backoff(0, base=0.5))
+        return chat(messages, model=fallback, attempts=3), fallback
+    ```
+  setup: |
+    lf_start
+    lf_give llm.py
+  check: |
+    lf_run <<'PY'
+    M, A = llmf.MSG, llmf.ANSWER
+    def t_falls_back():
+        llmf.setup(chat={"big": ["503", "503"], "small": []})
+        out = llmf.client().chat_with_fallback(M)
+        b, s = len(llmf.calls("chat", "big")), len(llmf.calls("chat", "small"))
+        assert out == (A, "small"), f"big is down: expect (answer, 'small'), got {out!r}"
+        assert b == 2 and s == 1, f"two tries on big, then small: saw big={b}, small={s}"
+    def t_big_fine():
+        llmf.setup()
+        out = llmf.client().chat_with_fallback(M)
+        assert out == (A, "big") and not llmf.calls("chat", "small"), f"big answers: no fallback, got {out!r}"
+    def t_no_fallback_on_400():
+        llmf.setup(chat={"big": ["400"], "small": []})
+        e = llmf.raises(lambda: llmf.client().chat_with_fallback(M))
+        assert getattr(e, "status", None) == 400, f"a 400 fails on any model: raise it (got {e!r})"
+        assert not llmf.calls("chat", "small"), "and don't ask small"
+    def t_long_retry_after():
+        llmf.setup(chat={"big": ["429:30", "429:30"], "small": []})
+        with llmf.Timer() as t:
+            out = llmf.client().chat_with_fallback(M, max_wait=5)
+        assert out == (A, "small"), f"got {out!r}"
+        assert t.secs < 3, f"Retry-After: 30 is more than max_wait=5: fall back at once (took {t.secs:.1f} s)"
+    def t_short_retry_after():
+        llmf.setup(chat={"big": ["429:1", "ok"], "small": []})
+        out = llmf.client().chat_with_fallback(M, max_wait=5)
+        g = llmf.gaps(llmf.calls("chat", "big"))
+        assert out == (A, "big"), f"Retry-After: 1 is worth waiting for on big, got {out!r}"
+        assert g and g[0] >= 0.9, f"wait the 1 s first (gap {g})"
+    llmf.run(globals())
+    PY
+    check_eq "big answers 503 twice: two tries on big, then the answer from small" "$(lf_res falls_back)" ok
+    check_eq "big answers: no fallback" "$(lf_res big_fine)" ok
+    check_eq "a 400 from big is raised; small is never asked" "$(lf_res no_fallback_on_400)" ok
+    check_eq "Retry-After: 30 is longer than max_wait=5: falls back at once" "$(lf_res long_retry_after)" ok
+    check_eq "Retry-After: 1 is worth waiting for: waits 1 s and big answers" "$(lf_res short_retry_after)" ok
+  solve: |
+    cp /opt/kubelab/llmf/lab/llm_solution.py /lab/llm.py
+
+- id: prog-155
+  title: "Capstone: an agent step that survives a bad afternoon"
+  difficulty: 4
+  kind: build
+  tags: [llm, agents, deadlines, idempotency, retries, capstone, python]
+  tutorial: |
+    **What you're learning.** How the pieces of this module fit together in one agent step that calls a model and two tools: retries with backoff and `Retry-After`, a deadline shared by every call, idempotency keys on the side effects, and an order of steps that never leaves half a job done.
+
+    ### One budget for the whole step
+
+    ```
+    handle_issue(text, deadline=20)
+       end = now + 20 s ───────────────────────────────────────────────┐
+       1. summary = chat(...)              retries, Retry-After        │ every call gets
+       2. ticket  = create_ticket(summary) one key, retries            │ only the time
+       3. notify(team, f"{ticket}: …")     one key, retries            │ that's left
+       return ticket ◄─────────────────────────────────────────────────┘
+    ```
+
+    Pass the **absolute** end time down (`end = time.monotonic() + deadline`), not "20 s" to each call, or three calls could take a minute.
+
+    ### Method
+
+    | Question | Where it was taught |
+    |---|---|
+    | Which errors are retried, and how long to wait? | prog-148, prog-149 |
+    | How does every wait stay inside the deadline? | prog-150 |
+    | How does a retried side effect happen only once? | prog-152 |
+    | What if the step can't finish? | below |
+
+    **Order matters.** Notify only after the ticket exists, and include its id. If the tracker is down, raise and notify nobody. A page that says "ticket ???" helps no one, and the caller can retry the whole step later (with idempotency keys it's safe).
+
+    ### Common mistakes
+
+    - A deadline per call instead of per step.
+    - Notifying before the ticket call succeeded.
+    - New idempotency keys on each retry (two tickets).
+    - Swallowing the final error and returning `None`.
+
+    ### Check your work
+
+    ```bash
+    llm-mock chat 429:1 503 ok; llm-mock tickets slow_ok:4 ok; llm-mock notify 500 ok
+    python3 -c 'import llm; print(llm.handle_issue("Checkout fails for EU customers", deadline=20))'
+    llm-mock log      # one ticket effect, one notify effect
+    ```
+  scenario: |
+    Write **`handle_issue(text, team="oncall", deadline=20)`** in **`/lab/llm.py`**: the bot's
+    whole step for a customer issue. It must:
+
+    1. Ask the model (`chat`) for a one-line summary of `text`.
+    2. Open **one** ticket with that summary (`create_ticket`).
+    3. Tell `team` once (`notify`), with a message that contains the ticket id.
+    4. Return the ticket id.
+
+    All within **`deadline`** seconds for the **whole step**: every call and every wait gets
+    only the time left, and if the time runs out (including a `Retry-After` that wouldn't
+    fit) raise **`DeadlineExceeded`**. Retries follow the earlier labs: 429/5xx/network errors
+    with backoff and `Retry-After` for the model; idempotency keys and 2 s tries for the
+    tools. If the ticket can't be created, raise, and **don't notify**.
+
+    The gateway is a mock at **`http://127.0.0.1:9400`** that misbehaves on request:
+    `llm-mock chat 429:2 503 ok` scripts the next chat answers, `llm-mock log` shows what it
+    received and when, `llm-mock help` lists every behaviour. The check imports
+    **`/lab/llm.py`** and runs hidden tests against the same mock, so keep the function
+    names and arguments.
+  hints:
+    - "Compute `end = time.monotonic() + deadline` once, and give `chat`, `create_ticket` and `notify` a way to take that end time."
+    - "In the tool helper, each try's timeout is `min(2, time left)`, and stop when no time is left."
+    - "Don't catch the ticket error in `handle_issue`: let it propagate, so `notify` is never reached."
+  solution: |
+    ```python
+    def handle_issue(text, team="oncall", deadline=20):
+        end = time.monotonic() + deadline
+        summary = chat([{"role": "user", "content": f"Summarise in one line: {text}"}], _end=end)
+        ticket = create_ticket(summary, _end=end)
+        notify(team, f"{ticket}: {summary}", _end=end)
+        return ticket
+    ```
+
+    `chat` and `_tool` take the absolute end time (`_end`) and bound every try and wait by it;
+    see `/opt/kubelab/llmf/lab/llm_solution.py` for the whole client.
+  setup: |
+    lf_start
+    lf_give llm.py
+  check: |
+    lf_run <<'PY'
+    def t_bad_afternoon():
+        llmf.setup(chat=["429:1", "503", "ok"], tickets=["slow_ok:4", "ok"], notify=["500", "ok"])
+        with llmf.Timer() as t:
+            tid = llmf.client().handle_issue("Checkout fails with error 502 for EU customers.", deadline=20)
+        tk, nt = llmf.effects("tickets"), llmf.effects("notify")
+        assert len(tk) == 1, f"exactly one ticket, the tracker has {len(tk)}"
+        assert tid == tk[0]["id"], f"return {tk[0]['id']}, got {tid}"
+        assert len(nt) == 1, f"the team must hear exactly once, got {len(nt)} messages"
+        assert t.secs < 20, f"took {t.secs:.1f} s, over the 20 s deadline"
+        g = llmf.gaps(llmf.calls("chat"))
+        assert g and g[0] >= 0.95, f"Retry-After: 1 was not honoured (gap {g[0] if g else None})"
+    def t_tracker_down():
+        llmf.setup(tickets=["503"] * 100)
+        with llmf.Timer() as t:
+            e = llmf.raises(lambda: llmf.client().handle_issue("x", deadline=8))
+        assert e is not None, "the tracker is down: raise"
+        assert t.secs < 9, f"deadline=8 but it took {t.secs:.1f} s"
+        assert not llmf.calls("notify"), "no ticket, no notification"
+    def t_no_time():
+        llmf.setup(chat=["429:30"])
+        with llmf.Timer() as t:
+            e = llmf.raises(lambda: llmf.client().handle_issue("x", deadline=10))
+        assert type(e).__name__ == "DeadlineExceeded" and t.secs < 2, f"Retry-After: 30 with a 10 s deadline: DeadlineExceeded at once (got {e!r} after {t.secs:.1f} s)"
+        assert not llmf.calls("tickets"), "and no ticket"
+    llmf.run(globals())
+    PY
+    check_eq "429, 503s, a late tracker and a failing notifier: one ticket, one notification, within the deadline" "$(lf_res bad_afternoon)" ok
+    check_eq "the tracker stays down: an error before the deadline, and no notification" "$(lf_res tracker_down)" ok
+    check_eq "Retry-After: 30 with a 10 s deadline: DeadlineExceeded at once, and no ticket" "$(lf_res no_time)" ok
+  solve: |
+    cp /opt/kubelab/llmf/lab/llm_solution.py /lab/llm.py
