@@ -8,7 +8,7 @@ what to consolidate. The target doesn't lower the bar: a lab should carry a real
 scenario and teach a concept. The parts of this list that the existing exercises don't cover
 are not started.
 
-Exercise counts (<!-- count:total -->1,882<!-- /count --> total):
+Exercise counts (<!-- count:total -->1,902<!-- /count --> total):
 
 | Topic | Exercises | Target | Track | Module files |
 |---|---|---|---|---|
@@ -19,8 +19,8 @@ Exercise counts (<!-- count:total -->1,882<!-- /count --> total):
 | Networking | <!-- count:networking -->106<!-- /count --> | 250 | `networking` | `exercises/networking/` |
 | Cloud & platform | <!-- count:cloud -->93<!-- /count --> | 250 | `cloud` | `exercises/cloud/` |
 | Data | <!-- count:data -->78<!-- /count --> | 250 | `data` | `exercises/data/` |
-| Defensive security | <!-- count:defensive -->103<!-- /count --> | 250 | `defensive` | `exercises/defensive/` |
-| Programming | <!-- count:programming -->147<!-- /count --> | 250 | `programming` | `exercises/programming/` |
+| Defensive security | <!-- count:defensive -->115<!-- /count --> | 250 | `defensive` | `exercises/defensive/` |
+| Programming | <!-- count:programming -->155<!-- /count --> | 250 | `programming` | `exercises/programming/` |
 | Data science | <!-- count:datascience -->83<!-- /count --> | 250 | `datascience` | `exercises/datascience/` |
 | Git | <!-- count:git -->279<!-- /count --> | 250 | `git` | `exercises/git/` |
 | Terraform | <!-- count:terraform -->120<!-- /count --> | 250 | `terraform` | `exercises/terraform/` |
@@ -52,8 +52,8 @@ Exercise counts (<!-- count:total -->1,882<!-- /count --> total):
 
 ### Build next (decided 2026-11-24)
 
-These come **before** everything else on this page, in this order. Items 1 to 6
-are done; the others aren't started.
+These come **before** everything else on this page, in this order. All nine are
+done.
 
 1. ~~**Reviewing AI-written code**~~ (Programming track, new module). **Done** in
    `exercises/programming/09-reviewing-ai-code.yaml` (prog-108..121, 14 labs). The lab Go
@@ -125,7 +125,12 @@ are done; the others aren't started.
    resumes where it left off, a workflow change that breaks determinism. Optionally
    LangGraph with SQLite checkpoints and a fake model. Checks read workflow history through
    the Temporal CLI.
-7. **Model supply chain** (Defensive security or Offensive security track). Model files
+7. ~~**Model supply chain**~~ **Done** in `exercises/defensive/11-model-supply-chain.yaml`
+   (sec-118..124: inspecting pickles with `pickletools`, a scanner for GLOBAL/INST/STACK_GLOBAL
+   with memo lookups and torch-style zips, a strict `find_class` unpickler, a hand-written
+   safetensors converter, SHA-256 pinning against a swapped mirror file, typo-squatted and
+   look-alike model ids, a triage capstone; kit `vms/kit/msc/`, stdlib only). Original plan:
+   (Defensive security or Offensive security track). Model files
    can run code when loaded: a pickle-based `.pt`/`.bin` that opens a shell on
    `torch.load`, found with `fickling`/`modelscan`-style inspection (or a small stdlib
    `pickletools` scanner), and converted to **safetensors**. Also: pinning model files by
@@ -133,7 +138,9 @@ are done; the others aren't started.
    mirror after the hash was recorded, provenance notes (who published it, which
    licence). Checks: the loader refuses unpinned or pickle files, the safe copy loads with
    identical tensors, the malicious file never executes (a canary file stays absent).
-8. **When LLM APIs fail** (Programming track, beside *Serving a model*). A mock
+8. ~~**When LLM APIs fail**~~ **Done** in `exercises/programming/12-llm-api-failures.yaml`
+   (prog-148..155, a stdlib mock gateway in `vms/kit/llmf/`, `llm-mock` to script it).
+   Original plan: (Programming track, beside *Serving a model*). A mock
    OpenAI-compatible upstream that the lab controls: 429s with `Retry-After`, 5xx bursts,
    a stream that stops mid-answer, a slow first token, a tool call that times out. The
    learner's client must back off with jitter and honour `Retry-After`, retry without doing
@@ -141,7 +148,12 @@ are done; the others aren't started.
    broken stream, open a circuit breaker, and keep a deadline across a multi-step tool
    chain. Checks read the mock's request log (counts, timing, duplicate side effects).
    Deterministic, no model needed.
-9. **Running coding agents safely** (Defensive security track; overlaps item 5). A coding
+9. ~~**Running coding agents safely**~~ **Done** in `exercises/defensive/12-coding-agents.yaml`
+   (sec-125..129: a container without the home directory, SSH agent, Docker socket or host
+   network; a PreToolUse-style policy hook; a hash-chained audit log; a server-side
+   pre-receive secret scan; a capstone replaying a hostile session; kit `vms/kit/agent/`).
+   The scoped-token lab (Gitea tokens can't expire) is not done. Original plan:
+   (Defensive security track; overlaps item 5). A coding
    agent is untrusted code with your credentials. Labs: a devcontainer with no host home
    directory and no SSH agent, an egress allow-list (package mirror and Git server only),
    a scoped short-lived CI token instead of a personal token, a secrets scan that blocks a

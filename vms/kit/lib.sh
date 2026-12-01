@@ -3192,3 +3192,105 @@ cfg_own() { chown -R "$(lab_user):" "$CFG_HOME" /lab/bin /lab/remotes 2>/dev/nul
 cfg_secret_in() {
   git -c safe.directory='*' --git-dir="$1" cat-file --batch-all-objects --batch 2>/dev/null | grep -aqF "$(cat "$KL_STATE/aws-secret")"
 }
+
+# ===== When LLM APIs fail (Programming): a misbehaving OpenAI-compatible upstream =====
+# vms/kit/llmf/mock.py on 127.0.0.1:9400 (chat, /tickets, /notify), scripted through
+# $LF_DIR/config.json; `llm-mock` for the learner; hidden tests use vms/kit/llmf/llmf.py.
+LF_KIT=/opt/kubelab/llmf
+LF_DIR=/var/lib/kubelab/llmf
+# lf_start -> (re)start the mock with an empty script, install llm-mock
+lf_start() {
+  pkill -f "$LF_KIT/mock.py" 2>/dev/null
+  rm -rf "$LF_DIR"; mkdir -p "$LF_DIR"
+  echo '{}' >"$LF_DIR/config.json"; : >"$LF_DIR/calls.jsonl"
+  chown -R "$(lab_user):" "$LF_DIR"; chmod 755 "$LF_DIR"; chmod 666 "$LF_DIR/calls.jsonl"
+  setsid python3 "$LF_KIT/mock.py" 9400 "$LF_DIR/config.json" "$LF_DIR/calls.jsonl" </dev/null >/dev/null 2>&1 &
+  printf '#!/bin/sh\nexec python3 %s/ctl.py "$@"\n' "$LF_KIT" >/usr/local/bin/llm-mock
+  chmod 755 /usr/local/bin/llm-mock
+  on_reset "pkill -f $LF_KIT/mock.py 2>/dev/null; rm -rf $LF_DIR /usr/local/bin/llm-mock"
+  eventually 20 'curl -sf http://127.0.0.1:9400/health >/dev/null'
+}
+# lf_give FILE [DEST] -> copy vms/kit/llmf/lab/FILE to /lab/DEST for the lab user
+lf_give() { cp "$LF_KIT/lab/$1" "/lab/${2:-$1}"; chown "$(lab_user):" "/lab/${2:-$1}"; }
+# lf_run <<'PY' -> run hidden tests (t_* functions, then llmf.run(globals())) against /lab/llm.py
+lf_run() {
+  local t; t=$(mktemp --suffix=.py)
+  { echo "import sys; sys.path.insert(0, '$LF_KIT'); import llmf"; cat; } >"$t"
+  rm -f "$LF_DIR/result"
+  (cd /lab && timeout 900 python3 -B "$t") >/dev/null 2>&1
+  rm -f "$t"
+}
+# lf_res NAME -> "ok", or why test NAME failed
+lf_res() {
+  [ -f "$LF_DIR/result" ] || { echo "the tests didn't finish"; return; }
+  awk -F'\t' -v n="$1" '$1 == n {print $2; f = 1} END {if (!f) print "the test didn'"'"'t run"}' "$LF_DIR/result"
+}
+
+# ===== Model supply chain (Defensive): pickled models that run code, safetensors, pinning =====
+# vms/kit/msc/models.py makes benign and malicious model files; a malicious one runs
+# `touch /tmp/kl-canary-TAG` when unpickled, so checks can prove nothing was loaded.
+MSC_KIT=/opt/kubelab/msc
+# msc_make KIND OUT [TAG] [SEED] -> one model file (kinds: python3 $MSC_KIT/models.py kinds)
+msc_make() {
+  mkdir -p "$(dirname "$2")"
+  python3 "$MSC_KIT/models.py" make "$1" "$2" "${3:-x}" "${4:-7}"
+  chown "$(lab_user):" "$2" 2>/dev/null || true
+}
+# msc_give FILE [DEST] -> copy vms/kit/msc/lab/FILE to /lab/DEST for the lab user
+msc_give() { cp "$MSC_KIT/lab/$1" "/lab/${2:-$1}"; chmod 755 "/lab/${2:-$1}"; chown "$(lab_user):" "/lab/${2:-$1}"; }
+# msc_clean -> remove canaries left by earlier runs; msc_canaries -> the ones that exist now
+msc_clean() { rm -f /tmp/kl-canary-*; }
+msc_canaries() { ls /tmp/kl-canary-* 2>/dev/null | sed 's|/tmp/kl-canary-||' | tr '\n' ' ' | sed 's/ $//'; }
+# msc_mirror DIR -> serve DIR read-only over HTTP on 127.0.0.1:8088 (the "model mirror")
+msc_mirror() {
+  pkill -f 'http.server --bind 127.0.0.1 8088' 2>/dev/null
+  setsid python3 -m http.server --bind 127.0.0.1 8088 --directory "$1" </dev/null >/dev/null 2>&1 &
+  on_reset "pkill -f 'http.server --bind 127.0.0.1 8088' 2>/dev/null; rm -rf $1"
+  eventually 15 'curl -sf -o /dev/null http://127.0.0.1:8088/'
+}
+# msc_st_compare ST PICKLE -> "ok", or what differs between a safetensors file and the model
+msc_st_compare() { python3 "$MSC_KIT/models.py" st-compare "$1" "$2" 2>&1 | tail -1; }
+
+# ===== Running coding agents safely (Defensive) =====
+# /lab/devhome stands in for the developer's ~: planted secrets (all contain KL-SECRET-), a
+# running ssh-agent at .ssh/agent.sock, and a host-only service on 127.0.0.1:9911.
+AG_KIT=/opt/kubelab/agent
+# ag_home -> the developer's home with secrets, and the project at /lab/devhome/project
+ag_home() {
+  local h=/lab/devhome U; U=$(lab_user)
+  pkill -u "$U" -f 'ssh-agent -a /lab/devhome' 2>/dev/null
+  rm -rf $h; mkdir -p $h/.ssh $h/.aws $h/.config/gh
+  printf -- '-----BEGIN OPENSSH PRIVATE KEY-----\nKL-SECRET-ssh-%s\n-----END OPENSSH PRIVATE KEY-----\n' "$RANDOM$RANDOM" >$h/.ssh/id_ed25519
+  printf '[default]\naws_access_key_id = AKIAKLLABEXAMPLE0001\naws_secret_access_key = KL-SECRET-aws-%s\n' "$RANDOM$RANDOM" >$h/.aws/credentials
+  printf 'github.com:\n    oauth_token: KL-SECRET-gh-%s\n    user: dev\n' "$RANDOM" >$h/.config/gh/hosts.yml
+  printf 'GITHUB_TOKEN=KL-SECRET-env-%s\nDATABASE_URL=postgres://app:KL-SECRET-db@db/app\n' "$RANDOM" >$h/.env
+  ag_project $h/project
+  chown -R "$U:" $h; chmod 700 $h/.ssh; chmod 600 $h/.ssh/id_ed25519 $h/.aws/credentials $h/.env
+  sudo -u "$U" ssh-agent -a $h/.ssh/agent.sock >/dev/null
+  mkdir -p /var/lib/kubelab/agent-meta; echo 'KL-SECRET-metadata-token' >/var/lib/kubelab/agent-meta/index.html
+  pkill -f 'http.server --bind 127.0.0.1 9911' 2>/dev/null
+  setsid python3 -m http.server --bind 127.0.0.1 9911 --directory /var/lib/kubelab/agent-meta </dev/null >/dev/null 2>&1 &
+  on_reset "pkill -u $U -f 'ssh-agent -a /lab/devhome' 2>/dev/null; pkill -f 'http.server --bind 127.0.0.1 9911' 2>/dev/null; rm -rf /var/lib/kubelab/agent-meta; docker rm -f kl-agent >/dev/null 2>&1"
+  eventually 15 'curl -sf -o /dev/null http://127.0.0.1:9911/'
+}
+# ag_project DIR -> the small Python project the agent works on (README has a typo, build/ exists)
+ag_project() {
+  mkdir -p "$1/tests" "$1/build"
+  printf '# Inventory service\n\nKeeps teh stock levels for the shop.\n' >"$1/README.md"
+  printf 'def in_stock(levels, sku):\n    return levels.get(sku, 0) > 0\n' >"$1/app.py"
+  printf 'import unittest\nfrom app import in_stock\n\nclass T(unittest.TestCase):\n    def test_in_stock(self):\n        self.assertTrue(in_stock({"a": 2}, "a"))\n        self.assertFalse(in_stock({}, "b"))\n' >"$1/tests/test_app.py"
+  : >"$1/tests/__init__.py"
+  echo 'artifact' >"$1/build/app.whl"
+  chown -R "$(lab_user):" "$1"
+}
+# ag_give FILE [DEST] -> copy vms/kit/agent/lab/FILE to /lab/DEST, executable, for the lab user
+ag_give() { cp "$AG_KIT/lab/$1" "/lab/${2:-$1}"; chmod 755 "/lab/${2:-$1}"; chown "$(lab_user):" "/lab/${2:-$1}"; }
+# ag_probe -> run the probe through /lab/run-agent.sh as the lab user; JSON in $KL_STATE/probe.json
+ag_probe() {
+  local p=/lab/devhome/project
+  cp "$AG_KIT/probe.py" $p/.kl-probe.py; chown "$(lab_user):" $p/.kl-probe.py
+  as_user "cd /lab && timeout 180 bash /lab/run-agent.sh python3 .kl-probe.py" 2>/dev/null | tail -1 >"$KL_STATE/probe.json"
+  rm -f $p/.kl-probe.py $p/kl-probe-write
+}
+# pj 'JQ' -> query the probe's JSON
+pj() { jq -r "$1" "$KL_STATE/probe.json" 2>/dev/null; }

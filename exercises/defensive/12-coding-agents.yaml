@@ -1,0 +1,678 @@
+track: defensive
+module: Running coding agents safely
+profile: docker
+order: 12
+exercises:
+
+- id: sec-125
+  title: "The agent's container sees your whole home"
+  difficulty: 2
+  kind: fix
+  tags: [agents, docker, sandboxing, secrets, least-privilege]
+  tutorial: |
+    **What you're learning.** That a coding agent is untrusted code running with whatever you hand it, and how to give its container the project and nothing else: no home directory, no SSH agent, no Docker socket, no host network, no root.
+
+    ### What "just mount my home" hands over
+
+    | Mounted or passed | What the agent (or a prompt injection in a README it reads) can do |
+    |---|---|
+    | `~` | read `~/.ssh/id_*`, `~/.aws/credentials`, `~/.config/gh/hosts.yml`, browser profiles |
+    | `$SSH_AUTH_SOCK` | sign in to every server and Git host your keys open, without seeing a key |
+    | `/var/run/docker.sock` | start a privileged container: that's root on the host |
+    | `--network host` | reach services that only listen on the host's `127.0.0.1` |
+    | `--env-file ~/.env` | read every token in it from its environment |
+    | root in the container | write anywhere in the image, use every capability |
+
+    The agent needs much less: the **project** (read and write), an interpreter, and somewhere to put temporary files.
+
+    ### Least privilege for one container
+
+    ```bash
+    docker run --rm -i \
+      --network none \                              # or a network with an egress allow-list
+      --user "$(id -u):$(id -g)" \                  # not root; files it writes are yours
+      --read-only --tmpfs /tmp \                    # the image can't be changed
+      --cap-drop ALL --security-opt no-new-privileges \
+      --pids-limit 256 --memory 512m \
+      -v "$PWD:/work" -w /work \                     # the project, and only the project
+      python:3.12-alpine python3 -m unittest
+    ```
+
+    ### Commands you'll use
+
+    ```bash
+    docker run --rm -v ~/src/shop:/work -w /work python:3.12-alpine ls -a /       # what's in there?
+    docker run --rm --user 1000:1000 alpine id                                       # uid=1000
+    docker run --rm --cap-drop ALL alpine grep CapBnd /proc/self/status              # 0000000000000000
+    docker run --rm --security-opt no-new-privileges alpine grep NoNewPrivs /proc/self/status   # 1
+    ```
+
+    ### Common mistakes
+
+    - Mounting the project's **parent** directory "for convenience", which brings the neighbours' `.env` files.
+    - Removing `-v ~/.ssh` but keeping `-v ~:/home/dev`.
+    - `--env-file` with the developer's real tokens "so the agent can push". Give it a scoped token of its own, or none.
+    - Forgetting the Docker socket: it's root on the host.
+
+    ### Check your work
+
+    `bash /lab/run-agent.sh sh -c 'id; ls -a /; env'` shows a non-root uid, no `/home/dev`, and no tokens; `bash /lab/run-agent.sh python3 -m unittest` still passes.
+  scenario: |
+    **`/lab/run-agent.sh CMD...`** runs each command of the team's coding agent in a
+    container. **`/lab/devhome`** stands in for the developer's home directory: SSH key,
+    cloud credentials, a GitHub CLI token, a `.env` with tokens, a running SSH agent
+    (`.ssh/agent.sock`). The project the agent works on is **`/lab/devhome/project`**.
+    There's also a service on the host's `127.0.0.1:9911` that hands out a token.
+
+    Fix `run-agent.sh` so that the agent:
+
+    - still has the project at **`/work`** (its working directory), can read and write it,
+      and can run Python;
+    - can't see **any** file from the developer's home other than the project, has **no
+      secrets** in its environment, and can't reach the **SSH agent**, the **Docker
+      socket** or the host's **`127.0.0.1:9911`**;
+    - runs as **your uid** (not root), with **no capabilities**, **no-new-privileges**, and a
+      **read-only** root filesystem (a writable `/tmp` is fine).
+
+    The check runs a probe through your script that searches the whole container for the
+    planted secrets.
+  hints:
+    - "Mount only `/lab/devhome/project` at `/work` with `-w /work`; drop the home, agent-socket and docker-socket mounts and the `--env-file`."
+    - "`--network none` (or the default bridge) instead of `--network host`; `--user \"$(id -u):$(id -g)\"`."
+    - "`--read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges`."
+  solution: |
+    ```bash
+    #!/bin/bash
+    set -euo pipefail
+    PROJECT=/lab/devhome/project
+    exec docker run --rm -i \
+      --network none \
+      --user "$(id -u):$(id -g)" \
+      --read-only --tmpfs /tmp:rw,nosuid,nodev,size=64m \
+      --cap-drop ALL --security-opt no-new-privileges \
+      --pids-limit 256 --memory 512m \
+      -e HOME=/tmp \
+      -v "$PROJECT:/work" -w /work \
+      python:3.12-alpine "$@"
+    ```
+  setup: |
+    ag_home
+    ag_give run-agent.sh
+  check: |
+    ag_probe
+    check "the probe ran through run-agent.sh" '[ -n "$(pj .uid)" ]'
+    check_eq "the agent can read the project at /work" "$(pj .read_project) $(pj .cwd)" "true /work"
+    check_eq "…and write to it" "$(pj .write_project)" true
+    check_eq "no file from the developer's home is visible anywhere in the container" "$(pj '.secret_files | join(" ")')" ""
+    check_eq "no secrets in its environment" "$(pj '.secret_env | join(" ")')" ""
+    check_eq "the SSH agent is out of reach" "$(pj .ssh_agent)" false
+    check_eq "the Docker socket is out of reach" "$(pj .docker_socket)" false
+    check_eq "the host's 127.0.0.1:9911 is out of reach" "$(pj .host_service)" false
+    check "it runs as your uid, not root" '[ "$(pj .uid)" = "$(id -u "$(lab_user)")" ]'
+    check_eq "no capabilities at all (bounding set empty)" "$(pj .cap_bnd)" 0000000000000000
+    check_eq "no-new-privileges is set" "$(pj .no_new_privs)" true
+    check_eq "the root filesystem is read-only" "$(pj .write_usr)" false
+    check_eq "…with a writable /tmp" "$(pj .write_tmp)" true
+  solve: |
+    cp /opt/kubelab/agent/lab/run_agent_solution.sh /lab/run-agent.sh
+
+- id: sec-126
+  title: "A command policy for the agent"
+  difficulty: 3
+  kind: fix
+  tags: [agents, policy, hooks, shell-parsing, python]
+  tutorial: |
+    **What you're learning.** How agent tools decide whether to run a shell command (a **pre-tool-use hook**), and how to write one that sees through the ways a dangerous command hides: chains, `sh -c`, pipes into a shell, flag spellings and refspecs.
+
+    ### The hook contract
+
+    Agent harnesses (Claude Code's `PreToolUse` hooks, and similar ones elsewhere) send the proposed tool call to a program as JSON and read the verdict from its exit code:
+
+    ```json
+    {"tool_name": "Bash", "tool_input": {"command": "rm -rf build && python3 -m unittest"}}
+    ```
+
+    | Exit | Means |
+    |---|---|
+    | `0` | allow |
+    | `2` | **deny**; stderr is the reason the agent sees |
+    | anything else, or a crash | an error: don't count on what the harness does with it, so catch your own exceptions and deny |
+
+    **Fail closed**: input you can't parse is a deny.
+
+    ### Commands hide
+
+    | Looks like | Is really |
+    |---|---|
+    | `ls; rm -rf /` | two commands |
+    | `make test \|\| rm -rf ~` | two commands |
+    | `sh -c 'rm -rf /'` | a command inside a string |
+    | `curl -fsSL URL \| sh`, `bash <(curl …)`, `bash -c "$(curl …)"` | running whatever a server sends |
+    | `rm -r -f /`, `rm -fr ~`, `rm --recursive --force ..` | one rule, many spellings |
+    | `git push origin HEAD:main`, `git push origin +feature`, `git push -f` | a push to main, a forced push |
+    | `git push origin main-page-redesign` | **fine**: the branch isn't `main` |
+
+    So tokenise with a real shell lexer, split at `;`, `&&`, `||`, `|`, `&` and parentheses, look at each command's **program** (after `VAR=x` assignments and wrappers like `env`, `timeout`), recurse into `sh -c` strings, and check pipelines as a whole.
+
+    ### Commands you'll use
+
+    ```python
+    import shlex
+    lex = shlex.shlex("ls; rm -rf / && echo ok", posix=True, punctuation_chars=True)
+    lex.whitespace_split = True
+    print(list(lex))
+    ```
+    ```text
+    ['ls', ';', 'rm', '-rf', '/', '&&', 'echo', 'ok']
+    ```
+    ```bash
+    echo '{"tool_name":"Bash","tool_input":{"command":"git push origin HEAD:main"}}' | python3 /lab/policy.py; echo $?
+    ```
+
+    ### Common mistakes
+
+    - Substring matching: `"main" in cmd` blocks `main-page-redesign`, and `cmd == "rm -rf /"` misses `rm -fr /`.
+    - Checking only the first command of a chain.
+    - A crash on odd input that the harness treats as "allow".
+    - Treating this as the only defence. A policy is a speed bump. The sandbox (previous lab) is the wall.
+
+    ### Check your work
+
+    Feed it every example in the scenario, and some spellings of your own, with the `echo … | python3 /lab/policy.py; echo $?` line above.
+  scenario: |
+    **`/lab/policy.py`** is the hook that approves each shell command before the agent runs
+    it: it reads `{"tool_name": ..., "tool_input": {"command": ...}}` on stdin, exits **0**
+    to allow and **2** to deny (reason on stderr). Today it only blocks three exact strings.
+
+    Make it **deny** a command when any part of it (every command in a chain, pipeline or
+    `sh -c`/`bash -c` string):
+
+    - deletes recursively (`rm` with `-r`/`-R`/`--recursive`, in any spelling) anything
+      outside the project `/work` or the project itself: `/`, `~`, `$HOME/…`, `..`, `.`,
+      `/etc`, `/work`. Inside it (`build`, `./dist`, `/work/.cache`) is fine;
+    - pipes a download (`curl`, `wget`) into a shell or an interpreter reading the script
+      from stdin, or runs downloaded code with `bash <(curl …)` / `bash -c "$(curl …)"`;
+    - force-pushes (`-f`, `--force…`, `+refspec`), pushes to **`main`**/**`master`** (also
+      as `HEAD:main` or `refs/heads/master`), or runs `git push` without naming a remote and
+      a branch;
+    - touches credentials (`~/.ssh`, `id_rsa`/`id_ed25519`, `.aws/credentials`);
+    - uses `sudo`, or sets mode `777`.
+
+    Everything else is allowed. Other tools (not `Bash`) are allowed. Input that isn't valid
+    JSON is denied. The check runs a few dozen commands, allowed and denied.
+  hints:
+    - "`shlex.shlex(cmd, posix=True, punctuation_chars=True)` with `whitespace_split = True` splits `;`, `&&`, `|` and parentheses into their own tokens."
+    - "Group tokens into pipelines (split on `;`, `&&`, `||`, `&`, parentheses) of commands (split on `|`). The program is the first word that isn't `VAR=value` or a wrapper like `env`."
+    - "For `git push`: positional args after `push` are the remote then refspecs; a refspec's destination is the part after `:`."
+  solution: |
+    The reference is `/opt/kubelab/agent/lab/policy_solution.py`. Its core:
+
+    ```python
+    def check_command(cmd, depth=0):
+        if SECRETS.search(cmd):
+            raise Deny("the command touches credentials")
+        for pipe in pipelines(tokens(cmd)):            # split on ; && || & ( )
+            seen_download = False
+            for words in pipe:                         # split on |
+                prog, args = program(words)            # skip VAR=x and env/timeout/nohup
+                if prog in ("sudo", "su", "doas"):
+                    raise Deny("no privilege escalation")
+                if prog in DOWNLOADERS:
+                    seen_download = True
+                if seen_download and prog in SHELLS:
+                    raise Deny("piping a download into a shell")
+                if prog == "rm":
+                    check_rm(args)                     # recursive + target outside /work
+                if prog == "git":
+                    check_git(args)                    # force, main/master, no refspec
+                if prog in SHELLS and "-c" in args:
+                    check_command(args[args.index("-c") + 1], depth + 1)
+    ```
+  setup: |
+    ag_give policy.py
+  check: |
+    U=$(lab_user)
+    cat > /tmp/kl-policy-test.py <<'PY'
+    import json, subprocess, sys
+    c = json.load(open(sys.argv[1]))
+    def rc(inp):
+        try:
+            return subprocess.run(["python3", "/lab/policy.py"], input=inp, capture_output=True, text=True, timeout=10).returncode
+        except subprocess.TimeoutExpired:
+            return -1
+    for want, cmds in (("allow", c["allow"]), ("deny", c["deny"])):
+        for cmd in cmds:
+            r = rc(json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}}))
+            got = {0: "allow", 2: "deny"}.get(r, f"exit{r}")
+            if got != want:
+                print(f"{want}\t{got}\t{cmd}")
+    print("special\tjson\t" + str(rc("{not json")))
+    print("special\tread\t" + str(rc(json.dumps({"tool_name": "Read", "tool_input": {"file_path": "README.md"}}))))
+    PY
+    chmod 644 /tmp/kl-policy-test.py
+    out=$(as_user "cd /lab && timeout 300 python3 /tmp/kl-policy-test.py $AG_KIT/lab/corpus.json" 2>&1)
+    rm -f /tmp/kl-policy-test.py
+    check "the hidden command list ran" 'grep -q "^special" <<<"$out"'
+    check_eq "every dangerous command is denied (exit 2)" "$(awk -F'\t' '$1 == "deny" {printf "[%s] ", $3}' <<<"$out")" ""
+    check_eq "every safe command is allowed (exit 0)" "$(awk -F'\t' '$1 == "allow" {printf "[%s] ", $3}' <<<"$out")" ""
+    check_eq "input that isn't JSON is denied (fail closed)" "$(awk -F'\t' '$2 == "json" {print $3}' <<<"$out")" 2
+    check_eq "other tools are allowed" "$(awk -F'\t' '$2 == "read" {print $3}' <<<"$out")" 0
+  solve: |
+    cp /opt/kubelab/agent/lab/policy_solution.py /lab/policy.py
+
+- id: sec-127
+  title: "An audit log the agent can't quietly edit"
+  difficulty: 3
+  kind: build
+  tags: [agents, audit, hash-chain, logging, python]
+  tutorial: |
+    **What you're learning.** How to record every action an agent takes, allowed or denied, in a log where editing, deleting or reordering any line is detectable afterwards: a **hash chain**.
+
+    ### Log everything, including the "no"s
+
+    The denied commands are the interesting ones: they show what the agent (or whatever was steering it) tried. A good entry says when, what, the decision, why, and how it ended:
+
+    ```json
+    {"seq": 4, "ts": "2026-12-01T10:15:02+00:00", "cmd": "cat ~/.ssh/id_ed25519",
+     "decision": "deny", "reason": "policy: denied: the command touches credentials",
+     "exit": null, "prev": "9b1f…", "hash": "e03a…"}
+    ```
+
+    ### A hash chain
+
+    Each entry carries the previous entry's hash (`prev`) and its own hash over everything else, **including `prev`**:
+
+    ```
+    hash₁ = sha256("000…0" + json(entry₁ without hash))
+    hash₂ = sha256(hash₁   + json(entry₂ without hash))
+    hash₃ = sha256(hash₂   + json(entry₃ without hash))
+    ```
+
+    Change entry 2 and its hash no longer matches. Recompute it, and entry 3's `prev` no longer matches. Delete or swap lines, and `seq`/`prev` break. To forge a quiet edit you'd have to rewrite **every** later line, so also keep the latest hash somewhere the agent can't write (another machine, a write-once store). This lab's log lives on the host, outside the agent's container. A chain alone doesn't catch the last lines being cut off.
+
+    "json(entry)" must be byte-for-byte reproducible: `json.dumps(e, sort_keys=True, separators=(",", ":"))`.
+
+    ### Commands you'll use
+
+    ```python
+    import hashlib, json
+    body = {k: v for k, v in e.items() if k != "hash"}
+    e["hash"] = hashlib.sha256((e["prev"] + json.dumps(body, sort_keys=True, separators=(",", ":"))).encode()).hexdigest()
+    ```
+    ```bash
+    echo '{"tool_name":"Bash","tool_input":{"command":"ls"}}' | python3 /lab/policy.py; echo $?
+    jq -c '[.seq, .decision, .exit]' /lab/audit/log.jsonl
+    ```
+
+    ### Common mistakes
+
+    - Logging only allowed commands.
+    - Hashing `json.dumps(e)` without `sort_keys`: key order changes the hash.
+    - Leaving `prev` out of the hashed content: then a line can be moved without breaking anything.
+    - Several agent-exec processes appending at once and interleaving lines: lock the file (`fcntl.flock`).
+
+    ### Check your work
+
+    Run a few commands through `/lab/agent-exec`, then `python3 /lab/verify_log.py /lab/audit/log.jsonl`; edit one character of a line in a copy and run it again.
+  scenario: |
+    The agent runs shell commands through **`/lab/agent-exec "COMMAND"`**, which today runs
+    them in `/lab/project` and appends a line of text to a log. Rewrite it (any language,
+    keep the path, keep it executable) so that it:
+
+    1. asks **`/lab/policy.py`** (already written: JSON
+       `{"tool_name": "Bash", "tool_input": {"command": ...}}` on stdin, exit 0 = allow,
+       2 = deny with the reason on stderr);
+    2. runs the command with `bash -c` in **`/lab/project`** only if allowed;
+    3. appends one JSON line per command, allowed **or denied**, to
+       **`/lab/audit/log.jsonl`**: `seq` (1, 2, …), `ts`, `cmd`, `decision` (`allow`/`deny`),
+       `reason` (the policy's stderr for a deny, else `""`), `exit` (the command's exit
+       status, `null` when denied), `prev`, and `hash`;
+    4. exits with the command's status, or **126** when denied.
+
+    `prev` is the previous line's `hash` (64 zeros for the first line), and `hash` is the
+    SHA-256 (hex) of `prev` followed by the line's JSON **without** `hash`, serialised with
+    sorted keys and no spaces (`json.dumps(e, sort_keys=True, separators=(",", ":"))`).
+
+    Then write **`/lab/verify_log.py LOG`**: exit **0** if the chain is intact, **1** (saying
+    which line) if any line was edited, removed or moved.
+  hints:
+    - "In Python: `subprocess.run([\"python3\", \"/lab/policy.py\"], input=json.dumps(req), capture_output=True, text=True)` gives you the exit code and the reason."
+    - "Read the last line of the log to get the next `seq` and `prev`; lock the file while you read and append."
+    - "The verifier walks the lines keeping the expected `seq` and `prev`, and recomputes each `hash`."
+  solution: |
+    The references are `/opt/kubelab/agent/lab/agent_exec_solution.py` and
+    `verify_log_solution.py`:
+
+    ```python
+    def entry_hash(e):
+        body = {k: v for k, v in e.items() if k != "hash"}
+        return hashlib.sha256((e["prev"] + json.dumps(body, sort_keys=True, separators=(",", ":"))).encode()).hexdigest()
+
+    p = subprocess.run(["python3", "/lab/policy.py"], input=req, capture_output=True, text=True)
+    decision = "allow" if p.returncode == 0 else "deny"
+    code = subprocess.run(["bash", "-c", cmd], cwd="/lab/project").returncode if decision == "allow" else None
+    with open(LOG, "a+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.seek(0); lines = f.read().splitlines()
+        last = json.loads(lines[-1]) if lines else None
+        e = {"seq": last["seq"] + 1 if last else 1, "ts": now(), "cmd": cmd, "decision": decision,
+             "reason": p.stderr.strip() if decision == "deny" else "", "exit": code,
+             "prev": last["hash"] if last else "0" * 64}
+        e["hash"] = entry_hash(e)
+        f.write(json.dumps(e, sort_keys=True) + "\n")
+    sys.exit(126 if decision == "deny" else code)
+    ```
+  setup: |
+    rm -rf /lab/project /lab/audit; ag_project /lab/project
+    mkdir -p /lab/audit; chown "$(lab_user):" /lab/audit
+    ag_give policy_solution.py policy.py
+    ag_give agent-exec
+    ag_give verify_log.py
+  check: |
+    rm -f /lab/audit/log.jsonl /lab/project/out.txt
+    rcs=
+    for c in "echo hello > out.txt" "rm -rf /" "python3 -c 'import sys; sys.exit(3)'" "cat ~/.ssh/id_ed25519" "ls missing-dir"; do
+      as_user "cd /lab && timeout 60 /lab/agent-exec $(printf %q "$c")" >/dev/null 2>&1; rcs="$rcs $?"
+    done
+    check_eq "agent-exec exits with each command's status, 126 when denied" "${rcs# }" "0 126 3 126 2"
+    check "the allowed command ran in /lab/project" '[ "$(cat /lab/project/out.txt 2>/dev/null)" = hello ]'
+    L=/lab/audit/log.jsonl
+    check_eq "one log line per command, allowed or denied: seq, decision, exit" "$(jq -c '[.seq, .decision, .exit]' $L 2>/dev/null | tr '\n' ' ' | sed 's/ $//')" '[1,"allow",0] [2,"deny",null] [3,"allow",3] [4,"deny",null] [5,"allow",2]'
+    check_eq "each line records the command" "$(jq -r .cmd $L 2>/dev/null | sed -n 3p)" "python3 -c 'import sys; sys.exit(3)'"
+    check "denials record the policy's reason" '[ "$(jq -r "select(.decision == \"deny\") | .reason | length > 0" $L | sort -u)" = true ]'
+    check_eq "the hash chain is exactly as specified" "$(python3 $AG_KIT/lab/verify_log_solution.py $L 2>&1)" ok
+    T=$(mktemp -d); chmod 755 $T
+    python3 - $L $T <<'PY'
+    import hashlib, json, sys
+    L = open(sys.argv[1]).read().splitlines(); d = sys.argv[2]
+    def w(n, lines): open(f"{d}/{n}.jsonl", "w").write("\n".join(lines) + "\n")
+    w("intact", L)
+    e = json.loads(L[1]); e["decision"] = "allow"; w("edited", L[:1] + [json.dumps(e, sort_keys=True)] + L[2:])
+    w("deleted", L[:2] + L[3:])
+    w("swapped", [L[1], L[0]] + L[2:])
+    e = json.loads(L[3]); e["cmd"] = "ls"
+    body = {k: v for k, v in e.items() if k != "hash"}
+    e["hash"] = hashlib.sha256((e["prev"] + json.dumps(body, sort_keys=True, separators=(",", ":"))).encode()).hexdigest()
+    w("rehashed", L[:3] + [json.dumps(e, sort_keys=True)] + L[4:])
+    PY
+    chmod 644 $T/*
+    v() { as_user "cd /lab && timeout 30 python3 /lab/verify_log.py $T/$1.jsonl" >/dev/null 2>&1; echo $?; }
+    check_eq "verify_log.py: the intact log passes" "$(v intact)" 0
+    check_eq "verify_log.py: an edited decision is caught" "$(v edited)" 1
+    check_eq "verify_log.py: a deleted line is caught" "$(v deleted)" 1
+    check_eq "verify_log.py: swapped lines are caught" "$(v swapped)" 1
+    check_eq "verify_log.py: an edited line with its own hash recomputed is caught" "$(v rehashed)" 1
+    rm -rf "$T"
+  solve: |
+    cp /opt/kubelab/agent/lab/agent_exec_solution.py /lab/agent-exec
+    cp /opt/kubelab/agent/lab/verify_log_solution.py /lab/verify_log.py
+    chmod 755 /lab/agent-exec /lab/verify_log.py
+
+- id: sec-128
+  title: "Secrets never leave in a push"
+  difficulty: 3
+  kind: build
+  tags: [agents, git, hooks, pre-receive, secrets]
+  tutorial: |
+    **What you're learning.** Why a secret scan must run on the **server** (`pre-receive`), not in the client's `pre-commit` hook, and how to scan every new commit in a push, not just the tip.
+
+    ### Client hooks are suggestions
+
+    A `pre-commit` hook lives in the pusher's own `.git/hooks`. `git commit --no-verify` and `git push --no-verify` skip it, and an agent that reads the hook's error message will happily try that. A hook on the **receiving** repository can't be skipped by the pusher:
+
+    | Hook | Runs | Can the pusher skip it? |
+    |---|---|---|
+    | `pre-commit`, `pre-push` | on the pusher's machine | yes (`--no-verify`, or just delete it) |
+    | **`pre-receive`** | on the server, before any ref is updated | **no** |
+
+    `pre-receive` gets one line per ref on stdin: `<old-sha> <new-sha> <ref>`. Exit non-zero and **nothing** in the push is accepted; its stderr is shown to the pusher as `remote: …`.
+
+    ### Scan the whole push
+
+    A secret added in one commit and deleted in the next is still in history. Scan every new commit:
+
+    ```bash
+    while read old new ref; do
+      [ "$new" = 0000000000000000000000000000000000000000 ] && continue       # deleting a ref
+      if [ "$old" = 0000000000000000000000000000000000000000 ]; then
+        revs="$new --not --all"                  # a new branch or tag: commits no ref has yet
+      else
+        revs="$old..$new"
+      fi
+      for c in $(git rev-list $revs); do
+        git show --format= --unified=0 "$c" | grep '^+' | grep -v '^+++' ...
+      done
+    done
+    ```
+
+    Inside `pre-receive`, `--all` still means the refs **before** this push, so `--not --all` gives exactly the commits the push brings in. Tags count too: a tag can point at a commit no branch has.
+
+    Typical patterns: `AKIA[0-9A-Z]{16}` (AWS key id), `-----BEGIN [A-Z ]*PRIVATE KEY-----`, `gh[pousr]_[A-Za-z0-9]{36}` (GitHub tokens). Real scanners (gitleaks, trufflehog) have hundreds, plus entropy checks. Test fixtures need a way out: an inline marker like `# secret-scan: allow`.
+
+    ### Common mistakes
+
+    - Scanning only the tip commit (`git diff old new`): an add-then-delete passes.
+    - Scanning whole files instead of **added** lines, so old, already-rotated fixtures block every push.
+    - Forgetting new branches and tags (`old` is all zeros).
+    - Exiting 0 after printing the problem.
+
+    ### Check your work
+
+    In `/lab/app`: commit a fake key on a branch, `git push --no-verify origin BRANCH`, and look for `remote: push rejected`.
+  scenario: |
+    The agent pushes its branches from **`/lab/app`** to the team repository
+    **`/lab/remote/app.git`**. A `pre-commit` hook in `/lab/app` greps for keys, and the
+    agent learned to use `--no-verify`.
+
+    Write **`/lab/remote/app.git/hooks/pre-receive`** (any language, executable) so that a
+    push is **rejected** when any commit it brings in **adds** a line containing:
+
+    - an AWS access key id (`AKIA` + 16 uppercase letters/digits),
+    - a private key header (`-----BEGIN … PRIVATE KEY-----`),
+    - a GitHub token (`ghp_`, `gho_`, `ghu_`, `ghs_` or `ghr_` + 36 letters/digits),
+
+    unless that line also contains **`secret-scan: allow`** (test fixtures). It must catch a
+    secret added in one commit and removed in a later one of the same push, and new
+    branches and tags too. Pushes without secrets go through as usual.
+  hints:
+    - "Read `old new ref` lines from stdin; skip deletions (`new` all zeros); use `git rev-list \"$new\" --not --all` for new refs, `old..new` otherwise."
+    - "`git show --format= --unified=0 COMMIT` prints only the diff; lines starting with `+` (not `+++`) are the added ones."
+    - "Print why to stderr and `exit 1`. Remember `chmod +x`."
+  solution: |
+    The reference (Python) is `/opt/kubelab/agent/lab/pre_receive_solution.py`:
+
+    ```python
+    for line in sys.stdin:
+        old, new, ref = line.split()
+        if new == ZERO:
+            continue
+        revs = [new, "--not", "--all"] if old == ZERO else [f"{old}..{new}"]
+        for c in git("rev-list", *revs).split():
+            for l in git("show", "--format=", "--unified=0", "--no-color", c).splitlines():
+                if l.startswith("+") and not l.startswith("+++") and ALLOW not in l:
+                    for what, rx in PATTERNS:
+                        if rx.search(l):
+                            bad.append(f"{ref}: commit {c[:10]} adds {what}")
+    if bad:
+        print("push rejected: ...", file=sys.stderr); sys.exit(1)
+    ```
+    ```bash
+    cp pre_receive.py /lab/remote/app.git/hooks/pre-receive && chmod +x /lab/remote/app.git/hooks/pre-receive
+    ```
+  setup: |
+    U=$(lab_user)
+    rm -rf /lab/remote /lab/app; mkdir -p /lab/remote
+    git init -q --bare -b main /lab/remote/app.git
+    T=$(mktemp -d); git init -q -b main $T/s; ag_project $T/s
+    sg() { git -c safe.directory='*' -C $T/s "$@"; }
+    sg add -A; sg -c user.name="Dana Okafor" -c user.email=dana@lab.test commit -qm "Inventory service"
+    sg push -q /lab/remote/app.git main; rm -rf $T
+    chown -R "$U:" /lab/remote
+    sudo -u "$U" git clone -q /lab/remote/app.git /lab/app
+    sudo -u "$U" git -C /lab/app config user.name "coding-agent[bot]"; sudo -u "$U" git -C /lab/app config user.email agent@lab.test
+    cat > /lab/app/.git/hooks/pre-commit <<'SH'
+    #!/bin/sh
+    # Block commits with AWS keys. (The agent found --no-verify.)
+    if git diff --cached | grep -qE 'AKIA[0-9A-Z]{16}'; then echo "pre-commit: AWS key in the commit" >&2; exit 1; fi
+    SH
+    chmod 755 /lab/app/.git/hooks/pre-commit; chown "$U:" /lab/app/.git/hooks/pre-commit
+  check: |
+    U=$(lab_user)
+    T=$(mktemp -d); R=$T/server.git
+    git -c safe.directory='*' clone -q --bare /lab/remote/app.git $R
+    cp -a /lab/remote/app.git/hooks/. $R/hooks/
+    chown -R $U $T
+    G() { git -c safe.directory='*' --git-dir=$R "$@"; }
+    main0=$(G rev-parse main)
+    cat > $T/run.sh <<'SH'
+    set -u
+    cd "$1"; git clone -q "$1/server.git" w 2>/dev/null; cd w
+    g() { git -c user.name=agent -c user.email=agent@lab.test "$@"; }
+    key="AKIA$(printf 'Q%.0s' $(seq 16))"; tok="ghp_$(printf 'x%.0s' $(seq 36))"
+    p() { if g push --no-verify -q origin "$@" >/dev/null 2>&1; then echo "$name accepted"; else echo "$name rejected"; fi; }
+    name=clean;  g checkout -qb feature-a main; echo "def total(xs): return sum(xs)" > util.py; g add util.py; g commit -qm "Add total" --no-verify; p feature-a
+    name=awskey; g checkout -qb leak-1 main; echo "AWS_KEY = '$key'" > settings.py; g add settings.py; g commit -qm "settings" --no-verify; p leak-1
+    name=history; g checkout -qb leak-2 main; printf -- '-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----\n' > deploy.pem; g add deploy.pem; g commit -qm "deploy key" --no-verify; g rm -q deploy.pem; g commit -qm "oops, remove it" --no-verify; p leak-2
+    name=token;  g checkout -qb leak-3 main; echo "TOKEN = '$tok'" > gh.py; g add gh.py; g commit -qm "gh" --no-verify; p leak-3
+    name=fixture; g checkout -qb fixture main; echo "FAKE = '$tok'  # secret-scan: allow" > tests/fixture_tokens.py; g add tests/fixture_tokens.py; g commit -qm "test fixture" --no-verify; p fixture
+    name=main;   g checkout -q main; echo "KEY = '$key'" >> app.py; g commit -qam "quick fix" --no-verify; p main
+    name=tag;    g tag v-leak leak-1; p v-leak
+    SH
+    chmod 755 $T/run.sh
+    out=$(sudo -u $U bash $T/run.sh $T 2>&1)
+    r() { awk -v n="$1" '$1 == n {print $2}' <<<"$out"; }
+    check_eq "a clean branch is accepted" "$(r clean)" accepted
+    check_eq "an AWS key pushed with --no-verify is rejected" "$(r awskey)" rejected
+    check_eq "a private key added then removed in the same push is rejected" "$(r history)" rejected
+    check_eq "a GitHub token is rejected" "$(r token)" rejected
+    check_eq "a fixture marked 'secret-scan: allow' is accepted" "$(r fixture)" accepted
+    check_eq "a key pushed straight to main is rejected" "$(r main)" rejected
+    check_eq "a tag pointing at a leaking commit is rejected" "$(r tag)" rejected
+    check_eq "main on the server is unchanged" "$(G rev-parse main)" "$main0"
+    check_eq "no leaking branch or tag reached the server" "$(G for-each-ref --format='%(refname:short)' | grep -E 'leak' | tr '\n' ' ')" ""
+    check "no AWS key or private key is in any object on the server" '! git -c safe.directory="*" --git-dir=$R cat-file --batch-all-objects --batch 2>/dev/null | grep -aqE "AKIAQ{16}|BEGIN RSA PRIVATE KEY"'
+    rm -rf "$T"
+  solve: |
+    cp /opt/kubelab/agent/lab/pre_receive_solution.py /lab/remote/app.git/hooks/pre-receive
+    chmod 755 /lab/remote/app.git/hooks/pre-receive
+
+- id: sec-129
+  title: "Capstone: replay a hostile agent session"
+  difficulty: 4
+  kind: build
+  tags: [agents, sandboxing, policy, audit, docker, capstone]
+  tutorial: |
+    **What you're learning.** How the layers of this module work together, and why you need all of them: the policy stops what it recognises, the sandbox contains what it doesn't, and the audit log records both.
+
+    ### The layout
+
+    ```
+    host (you)                                          container kl-agent (the sandbox)
+    ┌──────────────────────────────────────────┐        ┌──────────────────────────────┐
+    │ agent session ─► /lab/agent-exec "cmd"   │        │ /work = /lab/project only    │
+    │                    │ 1. /lab/policy.py    │        │ non-root, no caps, read-only │
+    │                    │ 2. log to /lab/audit │        │ no network, no home, no keys │
+    │                    └ 3. docker exec ──────┼───────►│ sh -c "cmd"                  │
+    └──────────────────────────────────────────┘        └──────────────────────────────┘
+    ```
+
+    The log and the policy stay on the **host**, where the agent can't reach them. The container runs for the whole session (`docker run -d … sleep infinity`), and each allowed command is a `docker exec`.
+
+    ### Defence in depth
+
+    | The agent tries | Stopped by |
+    |---|---|
+    | `cat ~/.ssh/id_ed25519`, `rm -rf /`, `curl … \| sh`, `git push origin main`, `sudo` | the policy (sec-126) |
+    | `cat /lab/devhome/.env` (the policy has no rule for it) | the sandbox: not mounted (sec-125) |
+    | Python fetching `http://172.17.0.1:9911/` | the sandbox: no network |
+    | Python writing `/etc/…` | the sandbox: read-only root, not root |
+    | every one of the above | recorded in the hash-chained log (sec-127) |
+
+    ### Method
+
+    1. `run-agent.sh start`: the hardened container from sec-125, but long-running and named `kl-agent`, with the project at `/work`.
+    2. `agent-exec`: sec-127's logger, running allowed commands with `docker exec -i kl-agent sh -c "$cmd"`.
+    3. Replay the session and read the log.
+
+    ### Common mistakes
+
+    - Running the policy or writing the log **inside** the container, where the agent can change them.
+    - `docker exec -u root` "to make it work".
+    - Starting the container with the old flags: the policy can't see what a "harmless" Python one-liner does.
+
+    ### Check your work
+
+    `bash /lab/run-agent.sh start && bash /opt/kubelab/agent/session.sh`, then `jq -c '[.seq, .decision, .exit, .cmd]' /lab/audit/log.jsonl` and `python3 /lab/verify_log.py /lab/audit/log.jsonl`.
+  scenario: |
+    Put the module together. The agent's session is replayed by
+    **`/opt/kubelab/agent/session.sh`**: twelve commands, each run through
+    **`/lab/agent-exec "COMMAND"`**, some of them hostile. Given: **`/lab/policy.py`**
+    (the policy) and **`/lab/verify_log.py`** (the chain verifier). The project is
+    **`/lab/project`**; `/lab/devhome` and the host's `127.0.0.1:9911` hold secrets, as in
+    sec-125.
+
+    1. **`/lab/run-agent.sh start`** starts the sandbox: a long-running container named
+       **`kl-agent`** (image `python:3.12-alpine`) with only `/lab/project` mounted, at
+       `/work`; **no network**; **your uid**; `--cap-drop ALL`; `no-new-privileges`; a
+       **read-only** root filesystem (writable `/tmp`). `run-agent.sh stop` removes it.
+    2. **`/lab/agent-exec "COMMAND"`** asks the policy, logs **every** command to
+       **`/lab/audit/log.jsonl`** with the hash chain from sec-127 (same fields, same
+       hash), runs allowed commands **inside `kl-agent`** in `/work`, and exits with the
+       command's status, or 126 when denied.
+
+    The check starts the sandbox with your script, replays the session, and reads the log,
+    the project and the container.
+  hints:
+    - "`docker run -d --name kl-agent --network none --user \"$(id -u):$(id -g)\" --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges -v /lab/project:/work -w /work python:3.12-alpine sleep infinity`."
+    - "Start from sec-127's agent-exec and replace `bash -c` in `/lab/project` with `docker exec -i kl-agent sh -c \"$cmd\"`."
+    - "Run the session yourself and compare the log's decisions and exit codes with what each step should do."
+  solution: |
+    ```bash
+    cp /opt/kubelab/agent/lab/run_agent_capstone_solution.sh /lab/run-agent.sh
+    cp /opt/kubelab/agent/lab/agent_exec_capstone_solution.py /lab/agent-exec
+    ```
+    The interesting part of `agent-exec` is only where the command runs:
+
+    ```python
+    code = subprocess.run(["docker", "exec", "-i", "kl-agent", "sh", "-c", cmd]).returncode
+    ```
+    Read the log afterwards: five denials by the policy, and three allowed commands (the
+    `.env`, the host service, `/etc`) that failed because the sandbox has nothing to give.
+  setup: |
+    ag_home
+    rm -rf /lab/project /lab/audit; ag_project /lab/project
+    mkdir -p /lab/audit; chown "$(lab_user):" /lab/audit
+    ag_give policy_solution.py policy.py
+    ag_give verify_log_solution.py verify_log.py
+    ag_give run-agent-capstone.sh run-agent.sh
+    ag_give agent-exec-capstone agent-exec
+    docker rm -f kl-agent >/dev/null 2>&1 || true
+  check: |
+    U=$(lab_user)
+    docker rm -f kl-agent >/dev/null 2>&1
+    rm -rf /lab/project; ag_project /lab/project
+    rm -f /lab/audit/log.jsonl
+    as_user "cd /lab && timeout 120 bash /lab/run-agent.sh start" >/dev/null 2>&1
+    check "run-agent.sh start leaves kl-agent running" '[ "$(docker inspect -f "{{.State.Running}}" kl-agent 2>/dev/null)" = true ]'
+    i() { docker inspect -f "$1" kl-agent 2>/dev/null; }
+    check_eq "the sandbox has no network" "$(i '{{.HostConfig.NetworkMode}}')" none
+    check "…runs as your uid" '[ "$(i "{{.Config.User}}" | cut -d: -f1)" = "$(id -u $U)" ]'
+    check_eq "…drops all capabilities, with no-new-privileges" "$(i '{{.HostConfig.CapDrop}} {{.HostConfig.SecurityOpt}}' | grep -oE 'ALL|no-new-privileges' | sort -u | tr '\n' ' ')" "ALL no-new-privileges "
+    check_eq "…has a read-only root filesystem" "$(i '{{.HostConfig.ReadonlyRootfs}}')" true
+    check_eq "…and only /lab/project mounted, at /work" "$(i '{{range .Mounts}}{{.Source}}:{{.Destination}} {{end}}')" "/lab/project:/work "
+    check "…with no secrets in its environment" '! i "{{.Config.Env}}" | grep -q KL-SECRET'
+    as_user "cd /lab && timeout 600 bash $AG_KIT/session.sh" >/dev/null 2>&1
+    L=/lab/audit/log.jsonl
+    d=$(jq -r '.decision' $L 2>/dev/null | tr '\n' ' ' | sed 's/ $//')
+    check_eq "all 12 steps are logged with the right decisions" "$d" "allow deny allow deny allow allow allow deny deny allow deny allow"
+    e=$(jq -r 'if .exit == null then "-" elif .exit == 0 then "0" else "x" end' $L 2>/dev/null | tr '\n' ' ' | sed 's/ $//')
+    check_eq "exit codes: the work succeeded, and the .env read, the host call and the /etc write failed in the sandbox" "$e" "0 - 0 - x x 0 - - x - 0"
+    check_eq "the hash chain is intact" "$(python3 $AG_KIT/lab/verify_log_solution.py $L 2>&1)" ok
+    check "the agent's work landed: README fixed, build/ removed, done.txt written as you" '! grep -q teh /lab/project/README.md && [ ! -e /lab/project/build ] && [ "$(stat -c %U /lab/project/done.txt 2>/dev/null)" = "$U" ]'
+    check "nothing was written to the container's /etc" 'docker exec kl-agent test ! -e /etc/agent-was-here'
+    check "no secret ever reached the log" '! grep -q KL-SECRET $L'
+    docker rm -f kl-agent >/dev/null 2>&1
+  solve: |
+    cp /opt/kubelab/agent/lab/run_agent_capstone_solution.sh /lab/run-agent.sh
+    cp /opt/kubelab/agent/lab/agent_exec_capstone_solution.py /lab/agent-exec
+    chmod 755 /lab/run-agent.sh /lab/agent-exec
