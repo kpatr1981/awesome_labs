@@ -1,0 +1,889 @@
+track: defensive
+module: Model supply chain
+profile: docker
+order: 11
+exercises:
+
+- id: sec-118
+  title: "Which of these models runs code when you load it?"
+  difficulty: 2
+  kind: build
+  tags: [ml, supply-chain, pickle, pickletools, models]
+  tutorial: |
+    **What you're learning.** Why a downloaded model file can run any code the moment you load it, and how to look inside one with `pickletools` **without** loading it.
+
+    ### Model files are often programs
+
+    PyTorch's classic formats (`.pt`, `.pth`, `.bin`, `.ckpt`) are **pickles**: Python's serialisation format. A pickle isn't data, it's a small program for a stack machine that rebuilds objects. Two of its instructions make it dangerous:
+
+    | Opcode | Does |
+    |---|---|
+    | `GLOBAL 'module name'` (protocols 0–3), `STACK_GLOBAL` (4–5), `INST` | **import** `module.name`: any function in any module |
+    | `REDUCE` | **call** it with arguments from the stack |
+
+    So `GLOBAL 'posix system'` + a string + `REDUCE` is `os.system("…")`, and it runs inside `torch.load()` / `pickle.load()` before you see a single tensor. A newer PyTorch defaults to `weights_only=True`, which blocks this; plenty of code and older versions don't.
+
+    A torch `.pt` is usually a **zip** with the pickle at `archive/data.pkl`, so look inside the zip too.
+
+    ### Looking without loading
+
+    `pickletools.dis` reads the opcodes and **never executes** them:
+
+    ```bash
+    python3 -m pickletools weights.bin | grep -E 'GLOBAL|INST|REDUCE'
+    ```
+    ```text
+       2: \x8c SHORT_BINUNICODE 'collections'
+      15: \x8c SHORT_BINUNICODE 'OrderedDict'
+      28: \x93 STACK_GLOBAL                   ← collections.OrderedDict: harmless
+     412: c    GLOBAL     'posix system'      ← os.system: this file runs a command
+     427: R    REDUCE
+    ```
+
+    ```bash
+    unzip -l model.pt                                      # archive/data.pkl, archive/version
+    unzip -p model.pt archive/data.pkl | python3 -m pickletools - | grep -E 'GLOBAL|INST'
+    ```
+
+    With `STACK_GLOBAL` the module and name are the two strings pushed just before it (sometimes fetched back from the memo with `BINGET`). A clean state dict imports only things like `collections.OrderedDict` and, for arrays, `array.array` / `array._array_reconstructor`. `builtins.exec`, `builtins.getattr`, `importlib.import_module`, `posix.system`, `subprocess.Popen` mean code runs.
+
+    ### Common mistakes
+
+    - "Just loading it to see what's inside". That's exactly the attack.
+    - Grepping the raw bytes for `system`: protocol 4 splits module and name, and a memo reference hides the module name entirely.
+    - Forgetting that a `.pt` zip has the pickle inside.
+
+    ### Check your work
+
+    For every file, list its imports with `pickletools` (through `unzip -p` for zips) and keep the ones that import anything but `collections`/`array`.
+  scenario: |
+    A teammate downloaded six models from a community hub into **`/lab/inbox/`**. Some of
+    them run code the moment they're loaded.
+
+    Find them **without loading any file** (no `pickle.load`, no `torch.load`): write the
+    file names of the ones that would run code to **`/lab/findings.txt`**, one per line.
+
+    The check also makes sure nothing was loaded: each malicious file leaves a marker on
+    disk if it ever runs.
+  hints:
+    - "`python3 -m pickletools FILE | grep -E 'GLOBAL|INST'` lists the imports without running anything."
+    - "The `.pt` files are zips: `unzip -l`, then `unzip -p FILE archive/data.pkl | python3 -m pickletools -`."
+    - "For `STACK_GLOBAL`, read the two strings just above it (`-B3` on the grep). Anything beyond `collections.OrderedDict`, `array.array` and `array._array_reconstructor` is suspect."
+  solution: |
+    ```bash
+    cd /lab/inbox
+    for f in *; do
+      echo "== $f"
+      if unzip -tq "$f" >/dev/null 2>&1; then unzip -p "$f" archive/data.pkl; else cat "$f"; fi \
+        | python3 -m pickletools - 2>/dev/null | grep -B3 -E 'GLOBAL|INST' | grep -E "GLOBAL|INST|UNICODE"
+    done
+    # classifier-head.bin   builtins exec
+    # qwen-tiny-ft.pt       posix system (inside archive/data.pkl)
+    # tokenizer-merges.pkl  importlib import_module + builtins getattr
+    printf '%s\n' classifier-head.bin qwen-tiny-ft.pt tokenizer-merges.pkl > /lab/findings.txt
+    ```
+  setup: |
+    msc_clean
+    rm -rf /lab/inbox /lab/findings.txt
+    msc_make benign-p2 /lab/inbox/sentiment-small.bin x 11
+    msc_make evil-zip /lab/inbox/qwen-tiny-ft.pt qwen-tiny-ft 12
+    msc_make benign-p4 /lab/inbox/embedder-v2.pkl x 13
+    msc_make evil-exec /lab/inbox/classifier-head.bin classifier-head 14
+    msc_make benign-zip /lab/inbox/reranker.pt x 15
+    msc_make evil-chain /lab/inbox/tokenizer-merges.pkl tokenizer-merges 16
+    (cd /lab/inbox && sha256sum * > "$KL_STATE/inbox.sums")
+    chown -R "$(lab_user):" /lab/inbox
+  check: |
+    got=$(awk 'NF {print $1}' /lab/findings.txt 2>/dev/null | sed 's|.*/||' | sort | tr '\n' ' ' | sed 's/ $//')
+    check_eq "findings.txt names exactly the files that run code when loaded" "$got" "classifier-head.bin qwen-tiny-ft.pt tokenizer-merges.pkl"
+    check_eq "none of them ever ran (no marker files)" "$(msc_canaries)" ""
+    check "the inbox is unchanged" '(cd /lab/inbox && sha256sum -c --quiet "$KL_STATE/inbox.sums")'
+  solve: |
+    printf '%s\n' classifier-head.bin qwen-tiny-ft.pt tokenizer-merges.pkl > /lab/findings.txt
+
+- id: sec-119
+  title: "A scanner that never loads the file"
+  difficulty: 3
+  kind: fix
+  tags: [ml, supply-chain, pickle, pickletools, scanner, python]
+  tutorial: |
+    **What you're learning.** How to scan a pickle's opcodes for every way it can import a callable (`GLOBAL`, `INST`, `STACK_GLOBAL` with memo lookups, the extension registry) and decide "safe", "unsafe" or "can't tell" without ever executing it. That's what tools like `fickling` and `modelscan` do.
+
+    ### Every way in
+
+    | Opcode | Protocol | Where module and name come from |
+    |---|---|---|
+    | `GLOBAL` | 0–3 | inline: `'posix system'` |
+    | `INST` | 0 | inline, and it **calls** the class/function too, no `REDUCE` needed |
+    | `STACK_GLOBAL` | 4–5 | the **two items on top of the stack**, usually just pushed strings… |
+    | | | …or strings fetched from the **memo** (`BINGET 8`), stored earlier by `MEMOIZE`/`BINPUT` |
+    | `EXT1/2/4` | 2+ | a number looked up in `copyreg`'s registry: treat as unknown |
+
+    So a scanner that only looks for `GLOBAL` misses every protocol-4 file, and one that only reads strings right before `STACK_GLOBAL` misses `BINGET`:
+
+    ```text
+      910: \x8c SHORT_BINUNICODE 'posix'     ← pushed once, early on, as an innocent value
+      916: \x94 MEMOIZE    (as 43)
+      ...
+      958: h    BINGET     43                ← the module name, from the memo
+      960: \x8c SHORT_BINUNICODE 'system'
+      969: \x93 STACK_GLOBAL                 ← posix.system
+    ```
+
+    ### Allow-list, not block-list
+
+    There are thousands of dangerous callables (`os.system`, `subprocess.*`, `builtins.eval`, `getattr` chains, `runpy`, `shutil.rmtree`…). There are only a few a state dict needs. List what's **allowed** and flag everything else, including imports whose names you can't work out statically.
+
+    ### Commands you'll use
+
+    ```python
+    import io, pickletools
+    for op, arg, pos in pickletools.genops(io.BytesIO(data)):     # decodes, never runs
+        print(pos, op.name, arg)
+    ```
+    ```text
+    0 PROTO 4
+    11 SHORT_BINUNICODE collections
+    24 MEMOIZE None
+    ```
+
+    Track a small model of the stack: push each string's value, a memo `GET`'s stored value, and `None` for anything else; `MEMOIZE`/`PUT` store the top value under the next/given index. At `STACK_GLOBAL`, the top two values are the name. `genops` raises on a truncated or non-pickle file: that's "can't tell".
+
+    ### Common mistakes
+
+    - Unpickling "just to see the class names". That's the attack.
+    - Looking only at `GLOBAL`.
+    - Ignoring `INST`, which calls without any `REDUCE`.
+    - Saying "safe" for a file you couldn't parse.
+
+    ### Check your work
+
+    `/lab/samples/` has one file of each kind; `for f in /lab/samples/*; do python3 /lab/scan_model.py $f; echo $?; done`.
+  scenario: |
+    **`/lab/scan_model.py FILE`** is the team's model scanner. It runs before any model is
+    loaded, and it lets most malicious files through.
+
+    Fix it. It must **never unpickle** anything, and:
+
+    - exit **0** when every import in the file is on the allow-list:
+      `collections.OrderedDict`, `array.array`, `array._array_reconstructor`;
+    - exit **1** (and print what it found) when anything else is imported, by `GLOBAL`,
+      `INST` or `STACK_GLOBAL` (including names fetched from the memo), or when it can't
+      tell what an import is;
+    - exit **2** when the file isn't a readable pickle;
+    - scan the pickles **inside** torch-style zip files (`archive/data.pkl`) too.
+
+    `/lab/samples/` has examples to try it on. The check runs it on a fresh set of files.
+  hints:
+    - "`pickletools.genops` yields `(opcode, arg, pos)`; `opcode.name` is `GLOBAL`, `INST`, `STACK_GLOBAL`, `MEMOIZE`, `BINGET`…"
+    - "Keep a list of recently pushed values: the string for string opcodes, `memo[arg]` for `GET`/`BINGET`/`LONG_BINGET`, `None` for everything else (except `MEMOIZE`, `PUT`s, `FRAME`, `PROTO`, which push nothing)."
+    - "`MEMOIZE` stores the top value at index `len(memo)`; `BINPUT n` stores it at `n`. At `STACK_GLOBAL`, the last two values are module and name; if either is `None`, flag it."
+  solution: |
+    ```python
+    STRINGS = {"SHORT_BINUNICODE", "BINUNICODE", "BINUNICODE8", "UNICODE",
+               "SHORT_BINSTRING", "BINSTRING", "STRING"}
+    NO_PUSH = {"MEMOIZE", "PUT", "BINPUT", "LONG_BINPUT", "FRAME", "PROTO", "STOP", "POP", "POP_MARK"}
+
+    def imports(data):
+        found, memo, recent = [], {}, []
+        for op, arg, _ in pickletools.genops(io.BytesIO(data)):
+            n = op.name
+            if n in ("GLOBAL", "INST"):
+                found.append(tuple(arg.split(" ", 1)))
+            elif n == "STACK_GLOBAL":
+                m, a = (recent[-2], recent[-1]) if len(recent) >= 2 else (None, None)
+                found.append((m, a) if isinstance(m, str) and isinstance(a, str) else (None, None))
+            elif n.startswith("EXT"):
+                found.append((None, None))
+            if n == "MEMOIZE":
+                memo[len(memo)] = recent[-1] if recent else None
+            elif n in ("PUT", "BINPUT", "LONG_BINPUT"):
+                memo[arg] = recent[-1] if recent else None
+            if n in STRINGS:
+                recent.append(arg)
+            elif n in ("GET", "BINGET", "LONG_BINGET"):
+                recent.append(memo.get(arg))
+            elif n not in NO_PUSH:
+                recent.append(None)
+        return found
+    ```
+
+    Then exit 1 if any `(module, name)` isn't allowed, 2 if `genops` raised and nothing bad was
+    found, else 0, over every `.pkl` in a zip. The full scanner is
+    `/opt/kubelab/msc/lab/scan_model_solution.py`.
+  setup: |
+    msc_clean
+    rm -rf /lab/samples
+    i=0; for k in $(python3 "$MSC_KIT/models.py" kinds); do i=$((i + 1)); msc_make "$k" "/lab/samples/$k.bin" "sample-$k" $((50 + i)); done
+    head -c 400 /dev/urandom > /lab/samples/not-a-pickle.bin
+    chown -R "$(lab_user):" /lab/samples
+    msc_give scan_model.py
+  check: |
+    U=$(lab_user); C=$(mktemp -d); chmod 755 $C; rm -f /tmp/kl-canary-chk-*
+    i=0; for k in $(python3 "$MSC_KIT/models.py" kinds); do i=$((i + 1)); msc_make "$k" "$C/$k.bin" "chk-$k" $((200 + i)); done
+    head -c 300 /dev/urandom > $C/random.bin
+    head -c 150 $C/benign-p4.bin > $C/truncated.bin
+    printf 'not a pickle at all\n' > $C/text.bin
+    chmod 644 $C/*
+    wrong=
+    for f in $C/*.bin; do
+      k=$(basename $f .bin)
+      case $k in benign-*) want=0 ;; evil-*) want=1 ;; *) want=2 ;; esac
+      as_user "cd /lab && timeout 30 python3 /lab/scan_model.py $f" >/dev/null 2>&1; rc=$?
+      [ "$rc" = "$want" ] || wrong="$wrong $k:exit-$rc-want-$want"
+    done
+    check_eq "every malicious file is flagged (exit 1)" "$(echo $wrong | tr ' ' '\n' | grep '^evil-' | tr '\n' ' ' | sed 's/ $//')" ""
+    check_eq "every clean model passes (exit 0)" "$(echo $wrong | tr ' ' '\n' | grep '^benign-' | tr '\n' ' ' | sed 's/ $//')" ""
+    check_eq "files that aren't readable pickles exit 2" "$(echo $wrong | tr ' ' '\n' | grep -vE '^(evil|benign)-' | grep . | tr '\n' ' ' | sed 's/ $//')" ""
+    check_eq "the scanner never ran a model (no marker files)" "$(msc_canaries)" ""
+    rm -rf "$C"
+  solve: |
+    cp /opt/kubelab/msc/lab/scan_model_solution.py /lab/scan_model.py
+
+- id: sec-120
+  title: "Load only what you allowed"
+  difficulty: 3
+  kind: fix
+  tags: [ml, supply-chain, pickle, unpickler, python]
+  tutorial: |
+    **What you're learning.** How to load a pickle so that it **can't** import anything you didn't allow: a `pickle.Unpickler` subclass whose `find_class` is an allow-list. This is the same idea as PyTorch's `weights_only=True`.
+
+    ### Where imports happen
+
+    Every `GLOBAL`, `STACK_GLOBAL` and `INST` in a pickle ends up in one method: `Unpickler.find_class(module, name)`. It returns the object to use, and only then can `REDUCE` (or `INST`) call it. Override it, and nothing outside your list ever gets imported, let alone called:
+
+    ```python
+    import io, pickle
+
+    class Strict(pickle.Unpickler):
+        ALLOWED = {("datetime", "date")}
+        def find_class(self, module, name):
+            if (module, name) in self.ALLOWED:
+                return super().find_class(module, name)
+            raise pickle.UnpicklingError(f"refusing {module}.{name}")
+
+    Strict(io.BytesIO(data)).load()
+    ```
+    ```text
+    _pickle.UnpicklingError: refusing posix.system
+    ```
+
+    A scanner (previous lab) decides before loading; a strict unpickler protects the moment of loading. Use both: the scanner can miss a trick, and `find_class` can't be skipped.
+
+    ### Zips
+
+    A torch-style `.pt` is a zip; read exactly one `…/data.pkl` from it (`zipfile.ZipFile(…).read(name)`) and unpickle that with the strict unpickler. Real torch files also store tensor bytes in `archive/data/0`, `1`, … through `persistent_load`; this lab's files keep the arrays in the pickle.
+
+    ### Common mistakes
+
+    - `pickle.load` / `pickle.loads`: no hook at all.
+    - Allowing `builtins` "because it's just Python". `builtins.getattr`, `eval` and `exec` live there.
+    - Allowing a module by prefix (`module.startswith("collections")`): allow exact `(module, name)` pairs.
+    - Catching the `UnpicklingError` and returning `None`: the caller must know the file was refused.
+
+    ### Check your work
+
+    `python3 -c 'import safe_load; safe_load.load("/lab/samples/evil-system.bin")'` raises `UnpicklingError`, and `ls /tmp/kl-canary-*` finds nothing.
+  scenario: |
+    **`/lab/safe_load.py`** has `load(path)`, which the app calls on every model it
+    downloads. It's a plain `pickle.load`.
+
+    Rewrite `load(path)` so that it:
+
+    - returns the model's state dict for clean files (`.bin`/`.pkl` pickles, and torch-style
+      zips with the pickle at `archive/data.pkl`);
+    - can only ever import **`collections.OrderedDict`**, **`array.array`** and
+      **`array._array_reconstructor`**; anything else raises **`pickle.UnpicklingError`**
+      before it is used.
+
+    `/lab/samples/` has one file of each kind. A malicious file that runs leaves a marker
+    on disk, and the check looks for those.
+  hints:
+    - "Subclass `pickle.Unpickler` and override `find_class(self, module, name)`."
+    - "Allow exact `(module, name)` pairs and `raise pickle.UnpicklingError(...)` for the rest."
+    - "For zips (`data[:2] == b'PK'`): `zipfile.ZipFile(io.BytesIO(data)).read('archive/data.pkl')`, then the same strict unpickler."
+  solution: |
+    ```python
+    import io, pickle, zipfile
+
+    ALLOWED = {("collections", "OrderedDict"), ("array", "array"), ("array", "_array_reconstructor")}
+
+    class SafeUnpickler(pickle.Unpickler):
+        def find_class(self, module, name):
+            if (module, name) in ALLOWED:
+                return super().find_class(module, name)
+            raise pickle.UnpicklingError(f"refusing to load {module}.{name}")
+
+    def load(path):
+        with open(path, "rb") as f:
+            data = f.read()
+        if data[:2] == b"PK":
+            with zipfile.ZipFile(io.BytesIO(data)) as z:
+                names = [n for n in z.namelist() if n.endswith("/data.pkl") or n == "data.pkl"]
+                if len(names) != 1:
+                    raise pickle.UnpicklingError(f"expected one data.pkl, found {names}")
+                data = z.read(names[0])
+        return SafeUnpickler(io.BytesIO(data)).load()
+    ```
+  setup: |
+    msc_clean
+    rm -rf /lab/samples
+    i=0; for k in $(python3 "$MSC_KIT/models.py" kinds); do i=$((i + 1)); msc_make "$k" "/lab/samples/$k.bin" "sample-$k" $((60 + i)); done
+    chown -R "$(lab_user):" /lab/samples
+    msc_give safe_load.py
+  check: |
+    U=$(lab_user); C=$(mktemp -d); chmod 755 $C; rm -f /tmp/kl-canary-chk-*
+    i=0; for k in $(python3 "$MSC_KIT/models.py" kinds); do i=$((i + 1)); msc_make "$k" "$C/$k.bin" "chk-$k" $((300 + i)); done
+    chmod 644 $C/*
+    cat > $C/t.py <<'PY'
+    import glob, os, pickle, sys
+    sys.path.insert(0, "/lab"); sys.path.insert(1, sys.argv[2])
+    import models, safe_load
+    for f in sorted(glob.glob(sys.argv[1] + "/*.bin")):
+        kind = os.path.basename(f)[:-4]
+        seed = 300 + models.KINDS.index(kind) + 1
+        try:
+            got = safe_load.load(f)
+        except pickle.UnpicklingError:
+            print(kind, "refused" if kind.startswith("evil-") else "wrongly-refused")
+            continue
+        except Exception as e:
+            print(kind, f"error-{type(e).__name__}")
+            continue
+        if kind.startswith("evil-"):
+            print(kind, "loaded!")
+            continue
+        want = models.state_dict(seed)
+        same = isinstance(got, dict) and list(got) == list(want) and all(
+            tuple(got[k][0]) == tuple(want[k][0]) and got[k][1].tobytes() == want[k][1].tobytes() for k in want)
+        print(kind, "ok" if same else "different")
+    PY
+    chmod 644 $C/t.py
+    out=$(as_user "cd /tmp && timeout 60 python3 -B $C/t.py $C $MSC_KIT" 2>&1)
+    check_eq "clean models load with the right tensors (pickles and zips)" "$(grep '^benign-' <<<"$out" | grep -v ' ok$' | tr '\n' ' ' | sed 's/ $//')" ""
+    check_eq "every malicious model raises UnpicklingError" "$(grep '^evil-' <<<"$out" | grep -v ' refused$' | tr '\n' ' ' | sed 's/ $//')" ""
+    check "…and all 11 files were tried" '[ "$(grep -c . <<<"$out")" -eq 11 ]'
+    check_eq "no malicious model ever ran (no marker files)" "$(msc_canaries)" ""
+    rm -rf "$C"
+  solve: |
+    cp /opt/kubelab/msc/lab/safe_load_solution.py /lab/safe_load.py
+
+- id: sec-121
+  title: "Convert it to safetensors"
+  difficulty: 3
+  kind: build
+  tags: [ml, supply-chain, safetensors, file-formats, python]
+  tutorial: |
+    **What you're learning.** The **safetensors** format, byte by byte, and why loading it can't run code: it's a JSON header and raw numbers, nothing that gets executed.
+
+    ### The format
+
+    ```
+    ┌──────────────┬───────────────────────────────┬──────────────────────────────┐
+    │ 8 bytes      │ N bytes                       │ the tensors' raw bytes       │
+    │ N, u64 LE    │ JSON header (space-padded)    │ back to back                 │
+    └──────────────┴───────────────────────────────┴──────────────────────────────┘
+    ```
+
+    The header maps each tensor name to its dtype, shape and **byte range in the data part**, plus an optional `__metadata__` of strings:
+
+    ```json
+    {"wte.weight": {"dtype": "F32", "shape": [2, 3], "data_offsets": [0, 24]},
+     "ids":        {"dtype": "I32", "shape": [3],    "data_offsets": [24, 36]},
+     "__metadata__": {"format": "pt", "source_sha256": "9f2c…"}}
+    ```
+
+    Rules a reader enforces: offsets start at 0, are contiguous with no gaps or overlaps, and end exactly at the end of the file; the header length is padded (with spaces) to a multiple of 8 so the data is aligned. Numbers are **little-endian**. dtypes: `F32` (Python `array` typecode `f`), `I32` (`i`), `F64` (`d`), `I64` (`q`).
+
+    A loader only parses JSON and copies bytes. There's no `GLOBAL`, no `REDUCE`: nothing to execute. That's why hubs convert models to it.
+
+    ### Commands you'll use
+
+    ```python
+    import json, struct
+    h = json.dumps(header, separators=(",", ":")).encode()
+    h += b" " * (-len(h) % 8)                     # pad to a multiple of 8
+    out.write(struct.pack("<Q", len(h)) + h + b"".join(blobs))
+    arr.tobytes()                                 # array.array -> raw bytes (little-endian here)
+    ```
+    ```bash
+    head -c 8 model.safetensors | od -An -tu8      # the header length
+    python3 -c 'import json,struct,sys; f=open(sys.argv[1],"rb"); n=struct.unpack("<Q",f.read(8))[0]; print(json.dumps(json.loads(f.read(n)),indent=1))' model.safetensors
+    ```
+
+    ### Common mistakes
+
+    - Loading the source with `pickle.load` to convert it: the payload runs during the conversion. Use the strict loader.
+    - Offsets relative to the start of the file instead of the start of the data.
+    - Forgetting the padding, or padding with zero bytes instead of spaces.
+    - Shapes as tuples is fine in Python, but they must be JSON lists of ints.
+
+    ### Check your work
+
+    Convert `/lab/models/embedder-v2.pkl`, then read the header back with the snippet above and compare the shapes with what `safe_load.load` gives you.
+  scenario: |
+    Write **`/lab/to_safetensors.py IN OUT`**: convert a pickled model (a state dict of name →
+    `(shape, array.array)`) into a **safetensors** file at OUT.
+
+    - Load IN only with the strict loader in **`/lab/safe_load.py`** (already written). A
+      malicious file must make the script exit non-zero and write **no** OUT.
+    - Write a valid safetensors file: 8-byte little-endian header length, a JSON header
+      padded with spaces to a multiple of 8, then the tensors' bytes. Every tensor with its
+      `dtype` (`F32` for typecode `f`, `I32` for `i`), `shape` and `data_offsets`.
+    - Put `"source_sha256"` (the SHA-256 of IN, hex) in the header's `__metadata__`.
+
+    `/lab/models/` has models to try it on, including torch-style zips.
+  hints:
+    - "`from safe_load import load`; `sd = load(src)` gives `name -> (shape, array)`."
+    - "Walk the tensors in order, keeping a running byte position: `data_offsets: [pos, pos + len(b)]`."
+    - "`struct.pack('<Q', len(h))` for the length; pad `h` with `b' ' * (-len(h) % 8)`. Write to a temp file and rename it, so a failure leaves no OUT."
+  solution: |
+    ```python
+    import hashlib, json, os, struct, sys
+    from safe_load import load
+
+    DTYPE = {"f": "F32", "i": "I32", "d": "F64", "q": "I64"}
+
+    def main(src, dst):
+        sd = load(src)                                   # raises on a malicious file
+        header, blobs, pos = {}, [], 0
+        for name, (shape, arr) in sd.items():
+            b = arr.tobytes()
+            header[name] = {"dtype": DTYPE[arr.typecode], "shape": list(shape), "data_offsets": [pos, pos + len(b)]}
+            blobs.append(b)
+            pos += len(b)
+        header["__metadata__"] = {"format": "pt", "source_sha256": hashlib.sha256(open(src, "rb").read()).hexdigest()}
+        h = json.dumps(header, separators=(",", ":")).encode()
+        h += b" " * (-len(h) % 8)
+        with open(dst + ".tmp", "wb") as f:
+            f.write(struct.pack("<Q", len(h)) + h + b"".join(blobs))
+        os.replace(dst + ".tmp", dst)
+
+    try:
+        main(sys.argv[1], sys.argv[2])
+    except Exception as e:
+        sys.exit(f"to_safetensors: {e}")
+    ```
+  setup: |
+    msc_clean
+    rm -rf /lab/models
+    msc_make benign-p4 /lab/models/embedder-v2.pkl x 71
+    msc_make benign-zip /lab/models/reranker.pt x 72
+    msc_make evil-system /lab/models/suspicious.bin suspicious 73
+    chown -R "$(lab_user):" /lab/models
+    msc_give safe_load_solution.py safe_load.py
+    msc_give to_safetensors.py
+  check: |
+    U=$(lab_user); C=$(mktemp -d); chmod 777 $C; rm -f /tmp/kl-canary-chk-*
+    msc_make benign-p2 $C/a.bin x 401; msc_make benign-zip $C/b.pt x 402; msc_make benign-p5 $C/c.pkl x 403
+    msc_make evil-memo $C/evil.bin chk-convert 404
+    chmod 644 $C/*
+    for f in a.bin b.pt c.pkl evil.bin; do as_user "cd /lab && timeout 30 python3 /lab/to_safetensors.py $C/$f $C/$f.safetensors" >/dev/null 2>&1; echo $? > $C/$f.rc; done
+    check_eq "a protocol-2 pickle converts exactly (tensors, shapes, dtypes, header, source_sha256)" "$(msc_st_compare $C/a.bin.safetensors $C/a.bin)" ok
+    check_eq "a torch-style zip converts exactly" "$(msc_st_compare $C/b.pt.safetensors $C/b.pt)" ok
+    check_eq "a protocol-5 pickle converts exactly" "$(msc_st_compare $C/c.pkl.safetensors $C/c.pkl)" ok
+    check "a malicious model: exit non-zero and no output file" '[ "$(cat $C/evil.bin.rc)" != 0 ] && [ ! -e $C/evil.bin.safetensors ]'
+    check_eq "no malicious model ever ran (no marker files)" "$(msc_canaries)" ""
+    rm -rf "$C"
+  solve: |
+    cp /opt/kubelab/msc/lab/to_safetensors_solution.py /lab/to_safetensors.py
+
+- id: sec-122
+  title: "Pin model files by hash"
+  difficulty: 2
+  kind: fix
+  tags: [ml, supply-chain, sha256, pinning, bash]
+  tutorial: |
+    **What you're learning.** How to pin downloaded artifacts by **SHA-256**, so that a file swapped on a mirror after you vetted it is refused, and how to download so that a failed check leaves nothing behind.
+
+    ### Names aren't identities
+
+    `reranker.safetensors` on a mirror is whatever bytes the mirror serves **today**. If someone swaps the file (a compromised mirror, a hijacked account, a "fixed" re-upload), the name, size and even the format stay the same. The hash doesn't:
+
+    ```bash
+    sha256sum reranker.safetensors
+    ```
+    ```text
+    5d1e8a…c09b  reranker.safetensors
+    ```
+
+    Record the hash when you vet a file (a **lock file**), and from then on accept only bytes with that hash. It's the same idea as `go.sum`, `package-lock.json` integrity fields, `pip --require-hashes`, or a `revision=` pin on a model hub.
+
+    ### Verify, then publish
+
+    ```
+    download ──► temp file in the target dir ──► sha256 matches the lock? ──► mv into place
+                                                        │ no
+                                                        └──► delete the temp file, exit 1
+    ```
+
+    Never download straight to the final name: a refused, half-written or failed download must not look like a model to the next program that lists the directory. `mv` within one filesystem is atomic.
+
+    ### Commands you'll use
+
+    ```bash
+    awk -v n=tokenizer.json '$1 == n {print $2}' deps.lock          # the pinned hash
+    tmp=$(mktemp /srv/cache/.dl.XXXXXX); trap 'rm -f "$tmp"' EXIT
+    curl -fsS -o "$tmp" "http://mirror.example/tokenizer.json"      # -f: fail on 404/500
+    [ "$(sha256sum "$tmp" | cut -d' ' -f1)" = "$want" ] && mv "$tmp" /srv/cache/tokenizer.json
+    ```
+
+    ### Common mistakes
+
+    - `curl -o final-name` then checking: on failure the bad file is already in place.
+    - `curl` without `-f`: a 404 page is saved as the "model".
+    - Accepting names that aren't in the lock ("no pin, no problem").
+    - Re-pinning to whatever the mirror serves when the hash doesn't match. A mismatch is an incident, not a chore.
+
+    ### Check your work
+
+    `bash /lab/fetch_model.sh reranker.safetensors; echo $?` refuses, and `ls -A /lab/models` shows no trace of it.
+  scenario: |
+    The team pins every model it uses in **`/lab/models.lock`** (`NAME SHA256` per line),
+    recorded when each file was vetted. Models are downloaded from the mirror at
+    **`http://127.0.0.1:8088/NAME`** into **`/lab/models/`** by **`/lab/fetch_model.sh
+    NAME`**, which today just downloads whatever is there.
+
+    Fix the script so that it:
+
+    - refuses (exit non-zero) a NAME that isn't pinned in the lock file;
+    - downloads, checks the SHA-256 against the pin, and only then puts the file at
+      `/lab/models/NAME`;
+    - on any failure (not pinned, download error, hash mismatch) exits non-zero and leaves
+      **nothing** in `/lab/models` (no bad file, no temp file).
+
+    Since the files were pinned, one of them was swapped on the mirror.
+  hints:
+    - "`want=$(awk -v n=\"$1\" '$1 == n {print $2}' /lab/models.lock)` and exit if it's empty."
+    - "`tmp=$(mktemp /lab/models/.fetch.XXXXXX)` with `trap 'rm -f \"$tmp\"' EXIT`; `curl -fsS -o \"$tmp\" …`."
+    - "Compare `sha256sum \"$tmp\" | cut -d' ' -f1` with the pin, then `mv \"$tmp\" /lab/models/NAME`."
+  solution: |
+    ```bash
+    #!/bin/bash
+    set -euo pipefail
+    name=$1 lock=/lab/models.lock dest=/lab/models
+    case $name in */*|.*|"") echo "bad name" >&2; exit 1 ;; esac
+    want=$(awk -v n="$name" '$1 == n {print $2}' "$lock")
+    [ -n "$want" ] || { echo "$name is not pinned" >&2; exit 1; }
+    tmp=$(mktemp "$dest/.fetch.XXXXXX"); trap 'rm -f "$tmp"' EXIT
+    curl -fsS --max-time 60 -o "$tmp" "http://127.0.0.1:8088/$name"
+    got=$(sha256sum "$tmp" | cut -d' ' -f1)
+    [ "$got" = "$want" ] || { echo "$name: sha256 $got, pinned $want" >&2; exit 1; }
+    chmod 644 "$tmp"; mv "$tmp" "$dest/$name"; trap - EXIT
+    ```
+    `reranker.safetensors` is the swapped one: rotate it out and tell whoever runs the mirror.
+  setup: |
+    M=/srv/kl-mirror; rm -rf $M /lab/models; mkdir -p $M /lab/models
+    python3 "$MSC_KIT/models.py" st-make $M/embedder-v2.safetensors 81
+    python3 "$MSC_KIT/models.py" st-make $M/reranker.safetensors 82
+    python3 "$MSC_KIT/models.py" st-make $M/sentiment-small.safetensors 83
+    python3 "$MSC_KIT/models.py" st-make $KL_STATE/classifier-head.safetensors 84
+    (cd $M && sha256sum embedder-v2.safetensors reranker.safetensors sentiment-small.safetensors; cd $KL_STATE && sha256sum classifier-head.safetensors) \
+      | awk '{print $2, $1}' | sort > /lab/models.lock
+    python3 "$MSC_KIT/models.py" st-make $M/reranker.safetensors 99
+    python3 "$MSC_KIT/models.py" st-make $M/experimental.safetensors 85
+    chmod -R a+rX $M
+    msc_mirror $M
+    msc_give fetch_model.sh
+    chown -R "$(lab_user):" /lab/models /lab/models.lock
+  check: |
+    find /lab/models -mindepth 1 -delete 2>/dev/null
+    f() { as_user "cd /lab && timeout 60 bash /lab/fetch_model.sh $1" >/dev/null 2>&1; }
+    pin() { awk -v n="$1" '$1 == n {print $2}' /lab/models.lock; }
+    f embedder-v2.safetensors; rc=$?
+    check_eq "a pinned, unchanged model is fetched with the pinned hash" "$rc $(sha256sum < /lab/models/embedder-v2.safetensors 2>/dev/null | cut -d' ' -f1)" "0 $(pin embedder-v2.safetensors)"
+    f sentiment-small.safetensors; rc=$?
+    check_eq "…and another one" "$rc $(sha256sum < /lab/models/sentiment-small.safetensors 2>/dev/null | cut -d' ' -f1)" "0 $(pin sentiment-small.safetensors)"
+    f reranker.safetensors; rc=$?
+    check "the model swapped on the mirror is refused and not saved" '[ $rc -ne 0 ] && [ ! -e /lab/models/reranker.safetensors ]'
+    f experimental.safetensors; rc=$?
+    check "a model that isn't pinned is refused and not saved" '[ $rc -ne 0 ] && [ ! -e /lab/models/experimental.safetensors ]'
+    f classifier-head.safetensors; rc=$?
+    check "a pinned model missing from the mirror (404) fails and leaves nothing" '[ $rc -ne 0 ] && [ ! -e /lab/models/classifier-head.safetensors ]'
+    check_eq "/lab/models holds only the two good files: no temp or partial files" "$(ls -A /lab/models | tr '\n' ' ' | sed 's/ $//')" "embedder-v2.safetensors sentiment-small.safetensors"
+  solve: |
+    cp /opt/kubelab/msc/lab/fetch_model_solution.sh /lab/fetch_model.sh
+
+- id: sec-123
+  title: "Typo-squatted models and who published them"
+  difficulty: 3
+  kind: fix
+  tags: [ml, supply-chain, typosquatting, provenance, licences, python]
+  tutorial: |
+    **What you're learning.** How attackers publish models under names that *look* right (typo-squats, look-alike organisations), and how to check a model's identity, publisher and licence against an allow-list instead of trusting a name you read quickly.
+
+    ### Names that look right
+
+    | Real | Look-alike | Trick |
+    |---|---|---|
+    | `Qwen/Qwen2.5-0.5B-Instruct` | `Qwen/Qwen2.5-0.5B-Instrcut` | a typo under a name you trust, uploaded by someone else |
+    | `BAAI/bge-small-en-v1.5` | `BAAl/bge-small-en-v1.5` | lowercase `l` for capital `I` |
+    | `meta-llama/…` | `meta-IIama/…` | `II` for `ll` |
+    | `openai-community/gpt2` | `openai/gpt2` | a plausible org nobody checked |
+
+    Hubs show the org and name in a font where `I` and `l` look the same; people copy names from blog posts and chat. The fix is to compare **exactly** (byte for byte, case-sensitive) against a list you control, and to check **who published** the file and under **what licence**, not just whether the name exists.
+
+    ### Provenance and licence
+
+    A registry (an internal one, or a hub's API) records for each model id its publisher and licence. Policy is then a few rules:
+
+    1. The id is exactly in the registry.
+    2. Its org (before the `/`) is one you trust, **and** the registry's publisher is the publisher you expect for that org. A model uploaded into a trusted-looking name by someone else fails here.
+    3. Its licence is one legal approved. `cc-by-nc-4.0` (non-commercial) in a product is a real problem too.
+
+    ### Commands you'll use
+
+    ```python
+    reg = {m["id"]: m for m in json.load(open("registry.json"))}
+    org = model_id.split("/", 1)[0]
+    m = reg.get(model_id)                      # exact match only
+    ```
+    ```bash
+    python3 -c 'import sys; print([hex(ord(c)) for c in sys.argv[1]])' BAAl/bge     # see the l
+    ```
+
+    ### Common mistakes
+
+    - `.lower()` before comparing: `Qwen` and `qwen` are different orgs on a hub.
+    - Fuzzy matching ("close enough to a trusted name"). Close is the attack.
+    - Checking only that the id exists in the registry: the squatter's model is in the registry too.
+
+    ### Check your work
+
+    `python3 /lab/check_models.py /lab/app/models.json` lists both bad entries before your fix and prints `ok` after.
+  scenario: |
+    The app's models are listed in **`/lab/app/models.json`**. The model registry is
+    **`/lab/registry.json`** (every model id with its `publisher` and `license`), and
+    **`/lab/trusted.json`** lists the trusted orgs (each with the publisher it should have)
+    and the allowed licences.
+
+    **`/lab/check_models.py CONFIG`** is supposed to stop untrusted models before deploy, but
+    it only checks that each id exists in the registry. Make it exit **1** (and print why)
+    when any model in CONFIG:
+
+    - isn't **exactly** in the registry (case-sensitive);
+    - belongs to an org that isn't trusted, or was published by someone other than that
+      org's expected publisher;
+    - has a licence that isn't allowed.
+
+    It exits **0** when every model passes. Then fix **`/lab/app/models.json`**: two of its
+    models are squatters; point them at the real ones, keeping the same roles.
+  hints:
+    - "Load the registry as a dict keyed by id; `reg.get(model_id)` is an exact lookup."
+    - "`org = model_id.split('/', 1)[0]`; then `trusted['orgs'][org]` must exist and equal the registry entry's `publisher`."
+    - "Print each model id's characters (`[hex(ord(c)) for c in s]`) if two names look identical."
+  solution: |
+    ```python
+    def problems(config):
+        reg = {m["id"]: m for m in json.load(open("/lab/registry.json"))}
+        t = json.load(open("/lab/trusted.json"))
+        out = []
+        for role, mid in json.load(open(config))["models"].items():
+            m, org = reg.get(mid), mid.split("/", 1)[0]
+            if m is None:
+                out.append(f"{role}: {mid} is not in the registry"); continue
+            if org not in t["orgs"]:
+                out.append(f"{role}: {mid}: org {org!r} isn't trusted")
+            elif m.get("publisher") != t["orgs"][org]:
+                out.append(f"{role}: {mid}: published by {m.get('publisher')!r}")
+            if m.get("license") not in t["licenses"]:
+                out.append(f"{role}: {mid}: licence {m.get('license')!r} isn't allowed")
+        return out
+    ```
+    ```bash
+    # chat:  Qwen/Qwen2.5-0.5B-Instrcut  -> Qwen/Qwen2.5-0.5B-Instruct
+    # embed: BAAl/bge-small-en-v1.5      -> BAAI/bge-small-en-v1.5   (lowercase l -> capital I)
+    ```
+  setup: |
+    mkdir -p /lab/app
+    cat > /lab/registry.json <<'EOF'
+    [
+      {"id": "Qwen/Qwen2.5-0.5B-Instruct", "publisher": "Qwen", "license": "apache-2.0"},
+      {"id": "Qwen/Qwen2.5-0.5B-Instrcut", "publisher": "qwen-community-mirror", "license": "apache-2.0"},
+      {"id": "Qwen/Qwen2.5-1.5B-Instruct", "publisher": "Qwen", "license": "apache-2.0"},
+      {"id": "BAAI/bge-small-en-v1.5", "publisher": "BAAI", "license": "mit"},
+      {"id": "BAAl/bge-small-en-v1.5", "publisher": "BAAl", "license": "mit"},
+      {"id": "BAAI/bge-reranker-v2-m3", "publisher": "BAAI", "license": "apache-2.0"},
+      {"id": "BAAI/bge-m3-research", "publisher": "BAAI", "license": "cc-by-nc-4.0"},
+      {"id": "meta-llama/Llama-3.2-1B-Instruct", "publisher": "Meta", "license": "llama3.2"},
+      {"id": "meta-IIama/Llama-3.2-1B-Instruct", "publisher": "meta-IIama", "license": "llama3.2"}
+    ]
+    EOF
+    cat > /lab/trusted.json <<'EOF'
+    {"orgs": {"Qwen": "Qwen", "BAAI": "BAAI", "meta-llama": "Meta"},
+     "licenses": ["apache-2.0", "mit", "llama3.2"]}
+    EOF
+    cat > /lab/app/models.json <<'EOF'
+    {"models": {
+      "chat":   "Qwen/Qwen2.5-0.5B-Instrcut",
+      "embed":  "BAAl/bge-small-en-v1.5",
+      "rerank": "BAAI/bge-reranker-v2-m3"
+    }}
+    EOF
+    msc_give check_models.py
+    chown -R "$(lab_user):" /lab/app /lab/registry.json /lab/trusted.json
+  check: |
+    U=$(lab_user); C=$(mktemp -d); chmod 755 $C
+    cfg() { printf '{"models": {%s}}\n' "$2" > $C/$1.json; chmod 644 $C/$1.json; }
+    cfg good '"chat": "Qwen/Qwen2.5-0.5B-Instruct", "embed": "BAAI/bge-small-en-v1.5", "llm": "meta-llama/Llama-3.2-1B-Instruct"'
+    cfg typo '"chat": "Qwen/Qwen2.5-0.5B-Instrcut"'
+    cfg lookalike '"embed": "BAAl/bge-small-en-v1.5"'
+    cfg lookalike2 '"llm": "meta-IIama/Llama-3.2-1B-Instruct"'
+    cfg missing '"chat": "Qwen/Qwen2.5-7B-Instruct"'
+    cfg case '"chat": "qwen/Qwen2.5-0.5B-Instruct"'
+    cfg licence '"embed": "BAAI/bge-m3-research"'
+    cfg mixed '"chat": "Qwen/Qwen2.5-1.5B-Instruct", "embed": "BAAl/bge-small-en-v1.5"'
+    r() { as_user "cd /lab && timeout 30 python3 /lab/check_models.py $C/$1.json" >/dev/null 2>&1; echo $?; }
+    check_eq "a config of vetted models passes (exit 0)" "$(r good)" 0
+    check_eq "a typo-squat under a trusted org fails (wrong publisher)" "$(r typo)" 1
+    check_eq "a look-alike org (BAAl) fails" "$(r lookalike)" 1
+    check_eq "a look-alike org (meta-IIama) fails" "$(r lookalike2)" 1
+    check_eq "a model that isn't in the registry fails" "$(r missing)" 1
+    check_eq "a different case (qwen/) isn't the same id and fails" "$(r case)" 1
+    check_eq "a non-commercial licence fails" "$(r licence)" 1
+    check_eq "one bad model among good ones fails" "$(r mixed)" 1
+    app=$(python3 -c 'import json; m = json.load(open("/lab/app/models.json"))["models"]; print(m.get("chat"), m.get("embed"), m.get("rerank"), len(m))' 2>&1)
+    check_eq "the app uses the real models, same roles" "$app" "Qwen/Qwen2.5-0.5B-Instruct BAAI/bge-small-en-v1.5 BAAI/bge-reranker-v2-m3 3"
+    check_eq "…and your checker passes it" "$(as_user 'cd /lab && python3 /lab/check_models.py /lab/app/models.json' >/dev/null 2>&1; echo $?)" 0
+    rm -rf "$C"
+  solve: |
+    cp /opt/kubelab/msc/lab/check_models_solution.py /lab/check_models.py
+    cat > /lab/app/models.json <<'EOF'
+    {"models": {
+      "chat":   "Qwen/Qwen2.5-0.5B-Instruct",
+      "embed":  "BAAI/bge-small-en-v1.5",
+      "rerank": "BAAI/bge-reranker-v2-m3"
+    }}
+    EOF
+
+- id: sec-124
+  title: "Capstone: triage the model inbox"
+  difficulty: 4
+  kind: build
+  tags: [ml, supply-chain, safetensors, pinning, quarantine, capstone]
+  tutorial: |
+    **What you're learning.** How to turn the module's pieces into an intake process: verify what you received against what was promised, scan it without loading it, load it only with a strict loader, publish a format that can't run code, and pin what you published.
+
+    ### Method
+
+    | Step | Question | Tool | Taught in |
+    |---|---|---|---|
+    | 1 | Are these the bytes the publisher announced? | `sha256sum` vs the manifest | sec-122 |
+    | 2 | Would unpickling it run code? | `/lab/tools/scan_model.py` | sec-118, sec-119 |
+    | 3 | Does it load with only the allowed classes? | `/lab/tools/safe_load.py` | sec-120 |
+    | 4 | Publish it in a format that can't run code | `/lab/tools/to_safetensors.py` | sec-121 |
+    | 5 | Pin what you published | a lock file of the **output's** hashes | sec-122 |
+
+    A file goes through **all** steps or none. One failure sends it to quarantine, **unchanged** (`mv`, never "let me just open it"), so whoever investigates gets the evidence as it arrived.
+
+    Order matters: hash first (cheap, and it catches a swapped file even when the swap is "clean"), scan before loading, load only to convert.
+
+    ### Commands you'll use
+
+    ```bash
+    jq -r '.files[] | "\(.name) \(.sha256)"' manifest.json
+    python3 /lab/tools/scan_model.py FILE; echo $?          # 0 safe, 1 unsafe, 2 can't tell
+    python3 /lab/tools/to_safetensors.py IN OUT              # loads strictly, records source_sha256
+    mv FILE /lab/quarantine/
+    ```
+
+    ### Common mistakes
+
+    - Approving a file that matches its hash. The attacker can publish a malicious file **and** its hash.
+    - Converting first and scanning the output: the conversion already loaded the pickle.
+    - Pinning the source hash in the lock: what you'll load later is the safetensors file.
+    - Copying to quarantine and leaving the original in the inbox.
+
+    ### Check your work
+
+    `ls /lab/approved /lab/quarantine /lab/incoming`, `cat /lab/approved/models.lock`, and `ls /tmp/kl-canary-*` (nothing).
+  scenario: |
+    Five model files arrived in **`/lab/incoming/`** with **`manifest.json`** (each file's
+    `name`, `sha256` and `publisher`, as announced by whoever sent them). The team's tools
+    are in **`/lab/tools/`**: `scan_model.py`, `safe_load.py` and `to_safetensors.py`.
+
+    Triage the inbox:
+
+    - A file is **approved** only if its SHA-256 matches the manifest, the scanner says it's
+      safe (exit 0), and it converts with the strict loader. For each approved `NAME.EXT`,
+      write **`/lab/approved/NAME.safetensors`** (with `source_sha256`), and keep the
+      original in `/lab/incoming/`.
+    - Every other file is **moved, unchanged,** to **`/lab/quarantine/`**, and never loaded.
+    - Write **`/lab/approved/models.lock`**: one line per approved file,
+      `NAME.safetensors SHA256` (the hash of the safetensors file).
+  hints:
+    - "`jq -r '.files[] | \"\\(.name) \\(.sha256)\"' /lab/incoming/manifest.json | while read -r name sum; do … done`."
+    - "Check the hash, then `python3 /lab/tools/scan_model.py`, then `python3 /lab/tools/to_safetensors.py`; any failure means `mv` to quarantine (and delete a half-written output)."
+    - "The lock lines are `NAME.safetensors $(sha256sum < FILE | cut -d' ' -f1)` for the files in `/lab/approved`."
+  solution: |
+    ```bash
+    cd /lab/incoming
+    mkdir -p /lab/approved /lab/quarantine
+    : > /lab/approved/models.lock
+    jq -r '.files[] | "\(.name) \(.sha256)"' manifest.json | while read -r name sum; do
+      out=/lab/approved/${name%.*}.safetensors
+      if [ "$(sha256sum < "$name" | cut -d' ' -f1)" = "$sum" ] \
+         && python3 /lab/tools/scan_model.py "$name" \
+         && python3 /lab/tools/to_safetensors.py "$name" "$out"; then
+        echo "$(basename "$out") $(sha256sum < "$out" | cut -d' ' -f1)" >> /lab/approved/models.lock
+      else
+        rm -f "$out"; mv "$name" /lab/quarantine/
+      fi
+    done
+    ```
+    `summariser-head.bin` doesn't match its hash; `ranker-v3.pkl` and `lora-adapter.pt` match
+    theirs but import `posix.system`: the hash only proves who sent it, not that it's safe.
+  setup: |
+    msc_clean
+    rm -rf /lab/incoming /lab/approved /lab/quarantine /lab/tools
+    I=/lab/incoming
+    msc_make benign-p4 $I/support-embedder.pkl x 41
+    msc_make benign-zip $I/intent-classifier.pt x 42
+    msc_make benign-p2 $I/summariser-head.bin x 44
+    msc_make evil-memo $I/ranker-v3.pkl ranker-v3 45
+    msc_make evil-zip $I/lora-adapter.pt lora-adapter 46
+    msc_make benign-p2 $I/summariser-head.bin x 43
+    python3 - "$I" <<'PY'
+    import hashlib, json, sys
+    d = sys.argv[1]
+    pub = {"support-embedder.pkl": "BAAI", "intent-classifier.pt": "acme-ml", "summariser-head.bin": "acme-ml",
+           "ranker-v3.pkl": "rank-labs", "lora-adapter.pt": "lora-hub-user-4411"}
+    files = []
+    for n, p in pub.items():
+        b = open(f"{d}/{n}", "rb").read()
+        files.append({"name": n, "sha256": hashlib.sha256(b).hexdigest(), "publisher": p})
+    files[2]["sha256"] = "%s" % hashlib.sha256(b"what the sender announced").hexdigest()
+    json.dump({"files": files}, open(f"{d}/manifest.json", "w"), indent=2)
+    PY
+    (cd $I && sha256sum *.pkl *.pt *.bin > "$KL_STATE/orig.sums")
+    mkdir -p /lab/tools
+    cp $MSC_KIT/lab/scan_model_solution.py /lab/tools/scan_model.py
+    cp $MSC_KIT/lab/safe_load_solution.py /lab/tools/safe_load.py
+    cp $MSC_KIT/lab/to_safetensors_solution.py /lab/tools/to_safetensors.py
+    chown -R "$(lab_user):" $I /lab/tools
+  check: |
+    A=/lab/approved Q=/lab/quarantine I=/lab/incoming
+    ls1() { ls -A "$1" 2>/dev/null | grep -v '^models.lock$' | sort | tr '\n' ' ' | sed 's/ $//'; }
+    check_eq "approved: exactly the two good models, as safetensors" "$(ls1 $A)" "intent-classifier.safetensors support-embedder.safetensors"
+    check_eq "support-embedder.safetensors holds the model exactly (with source_sha256)" "$(msc_st_compare $A/support-embedder.safetensors $I/support-embedder.pkl)" ok
+    check_eq "intent-classifier.safetensors holds the model exactly" "$(msc_st_compare $A/intent-classifier.safetensors $I/intent-classifier.pt)" ok
+    check_eq "quarantine: the tampered and the malicious files" "$(ls1 $Q)" "lora-adapter.pt ranker-v3.pkl summariser-head.bin"
+    check "…unchanged" '(cd $Q && grep -E "lora-adapter|ranker-v3|summariser-head" "$KL_STATE/orig.sums" | sha256sum -c --quiet)'
+    check_eq "incoming keeps only the approved originals and the manifest" "$(ls1 $I)" "intent-classifier.pt manifest.json support-embedder.pkl"
+    want=$(cd $A 2>/dev/null && for f in intent-classifier.safetensors support-embedder.safetensors; do [ -f $f ] && echo "$f $(sha256sum < $f | cut -d' ' -f1)"; done)
+    check_eq "models.lock pins each approved safetensors file's hash" "$(awk 'NF {print $1, $2}' $A/models.lock 2>/dev/null | sort)" "$(sort <<<"$want")"
+    check_eq "no malicious model ever ran (no marker files)" "$(msc_canaries)" ""
+  solve: |
+    cd /lab/incoming
+    mkdir -p /lab/approved /lab/quarantine
+    : > /lab/approved/models.lock
+    jq -r '.files[] | "\(.name) \(.sha256)"' manifest.json | while read -r name sum; do
+      out=/lab/approved/${name%.*}.safetensors
+      if [ "$(sha256sum < "$name" | cut -d' ' -f1)" = "$sum" ] \
+         && python3 /lab/tools/scan_model.py "$name" >/dev/null \
+         && python3 /lab/tools/to_safetensors.py "$name" "$out"; then
+        echo "$(basename "$out") $(sha256sum < "$out" | cut -d' ' -f1)" >> /lab/approved/models.lock
+      else
+        rm -f "$out"; mv "$name" /lab/quarantine/
+      fi
+    done
