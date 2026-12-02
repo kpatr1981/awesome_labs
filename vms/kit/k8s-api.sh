@@ -150,9 +150,26 @@ reset() {
   done
   # CRDs an exercise installed must be gone, or the next exercise installing them again is
   # refused ("create not allowed while custom resource definition is terminating")
+  # A CRD only goes once every instance of it is gone, so an instance held by a finalizer
+  # (or a slow cleanup) keeps it terminating: after a minute strip the instances' finalizers,
+  # delete them, and wait again
   kubectl get crd -o name | sort >/tmp/kl-now
-  comm -13 "$P/customresourcedefinitions.txt" /tmp/kl-now | xargs -r kubectl wait --for=delete --timeout=120s >/dev/null 2>&1 ||
-    echo "warning: custom resource definitions still terminating"
+  local crds; crds=$(comm -13 "$P/customresourcedefinitions.txt" /tmp/kl-now)
+  if [ -n "$crds" ] && ! echo "$crds" | xargs kubectl wait --for=delete --timeout=60s >/dev/null 2>&1; then
+    local c ns name
+    for c in $crds; do
+      c=${c#*/}
+      kubectl get "$c" -A -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{"\n"}{end}' 2>/dev/null |
+        while read -r ns name; do
+          [ -z "$name" ] && { name=$ns; ns=; }
+          kubectl ${ns:+-n "$ns"} patch "$c" "$name" --type=merge -p '{"metadata":{"finalizers":null}}' >/dev/null 2>&1
+          kubectl ${ns:+-n "$ns"} delete "$c" "$name" --wait=false --ignore-not-found >/dev/null 2>&1
+        done
+    done
+    kubectl get crd -o name | sort >/tmp/kl-now
+    comm -13 "$P/customresourcedefinitions.txt" /tmp/kl-now | xargs -r kubectl wait --for=delete --timeout=120s >/dev/null 2>&1 ||
+      echo "warning: custom resource definitions still terminating:" $(comm -13 "$P/customresourcedefinitions.txt" /tmp/kl-now)
+  fi
   # PVs left behind (Retain policy etc.)
   kubectl get pv -o name | sort >/tmp/kl-now
   comm -13 "$P/persistentvolumes.txt" /tmp/kl-now | xargs -r kubectl patch --type=merge -p '{"metadata":{"finalizers":null}}' >/dev/null 2>&1

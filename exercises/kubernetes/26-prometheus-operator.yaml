@@ -745,6 +745,179 @@ exercises:
         interval: 15s
     EOF
 
+- id: k8s-432
+  title: The dashboard that says No data
+  difficulty: 2
+  kind: fix
+  tags: [grafana, prometheus, datasource, provisioning, dashboards]
+  tutorial: |
+    **What you're learning.** How Grafana gets its data from Prometheus, how datasources and dashboards are **provisioned** from files, and how to find out why a panel says *No data*.
+
+    ### Grafana from zero
+
+    **Grafana** draws dashboards. It stores no metrics itself. Each panel holds a **query** and the **datasource** to send it to, and Grafana's server runs the query and draws the answer:
+
+    ```text
+    browser ──► Grafana server ──(PromQL over HTTP)──► Prometheus
+                 │
+                 ├─ datasources: name, type, uid, url
+                 └─ dashboards (JSON): panels ─► targets: {datasource: {uid}, expr}
+    ```
+
+    A panel names its datasource by **`uid`**, not by its display name. If no datasource has that uid, the panel can't run its query, and the dashboard shows *No data* or a small red triangle.
+
+    ### Provisioning: Grafana configured from files
+
+    Clicking a datasource together in the UI is lost when the pod restarts. Instead, Grafana reads YAML and JSON files **at startup** from `/etc/grafana/provisioning/`. In Kubernetes those files come from ConfigMaps:
+
+    ```yaml
+    # /etc/grafana/provisioning/datasources/metrics.yaml
+    apiVersion: 1
+    datasources:
+    - name: Metrics
+      uid: metrics-main          # what dashboards point at
+      type: prometheus
+      access: proxy              # Grafana's SERVER sends the queries
+      url: http://victoria.observability.svc:8428
+      jsonData:
+        timeInterval: 30s        # the scrape interval
+    ```
+
+    `access: proxy` means the **Grafana pod** connects to `url`, not your browser. So `localhost` in that URL means *the Grafana container itself*. Use the Service's DNS name instead: `http://<service>.<namespace>.svc:<port>`.
+
+    Datasource files are read **only when Grafana starts**. After editing the ConfigMap, restart it:
+    ```bash
+    kubectl -n observability rollout restart deploy/grafana
+    kubectl -n observability rollout status deploy/grafana
+    ```
+    A ConfigMap mounted as a volume reaches the pod within about a minute; a restart picks it up straight away.
+
+    ### Commands you'll use
+
+    Grafana's HTTP API answers the same questions as the UI. From the control plane:
+
+    ```bash
+    kubectl -n observability port-forward svc/grafana 3000:3000 &
+    curl -s -u admin:admin localhost:3000/api/datasources | jq -r '.[] | "\(.uid) \(.name) \(.url)"'
+    ```
+    ```text
+    metrics-old Metrics http://localhost:8428
+    ```
+    ```bash
+    curl -s -u admin:admin localhost:3000/api/datasources/uid/metrics-old/health | jq .
+    ```
+    ```text
+    { "message": "Post \"http://localhost:8428/api/v1/query\": dial tcp [::1]:8428: connect: connection refused", "status": "ERROR" }
+    ```
+    And which uid does the dashboard want?
+    ```bash
+    curl -s -u admin:admin localhost:3000/api/dashboards/uid/node-overview | jq -r '.dashboard.panels[] | "\(.title): \(.datasource.uid)"'
+    ```
+    Grafana's log tells you about provisioning problems: `kubectl -n observability logs deploy/grafana | grep -i provision`.
+
+    ### Common mistakes
+
+    - Changing the dashboard to fit the datasource. Dashboards are shared; every other dashboard that uses the expected uid stays broken.
+    - Creating a second datasource by hand in the UI. It disappears with the pod, and the provisioned one is still wrong.
+    - Editing the ConfigMap and not restarting Grafana.
+    - Pointing `url` at `localhost` or at a pod IP.
+
+    ### Check your work
+
+    The datasource's health check says **OK**, and every panel of the dashboard draws a line or a number.
+  scenario: |
+    Grafana runs in namespace **`monitoring`** next to the Prometheus **`lab`**
+    (Service **`prometheus:9090`**, which works: try a query against it). The shop
+    team's dashboard **Shop overview** (uid `shop`) shows **No data** in both panels.
+
+    Grafana is provisioned from ConfigMaps: **`grafana-datasources`** (the
+    datasource), **`grafana-dashboards`** (the dashboards) and
+    **`grafana-dashboard-provider`**. Fix the **datasource** so the dashboard works.
+
+    - Don't change the dashboards: other teams' dashboards expect the same datasource.
+    - Keep the datasource provisioned from `grafana-datasources`: nothing created by hand.
+    - Grafana's admin is `admin` / `admin`; it's the Service `grafana:3000`.
+  hints:
+    - "Which datasource `uid` do the dashboard's panels ask for, and which uid does the provisioned datasource have? `curl -s -u admin:admin localhost:3000/api/dashboards/uid/shop | jq '.dashboard.panels[].datasource'` after a port-forward."
+    - "The datasource's `access` is `proxy`: who connects to its `url`, and what is `localhost` for them?"
+    - "Datasource files are read at startup: restart Grafana after you edit the ConfigMap."
+  solution: |
+    ```bash
+    kubectl -n monitoring port-forward svc/grafana 3000:3000 >/dev/null &
+    curl -s -u admin:admin localhost:3000/api/dashboards/uid/shop | jq -r '.dashboard.panels[].datasource.uid'   # prometheus
+    curl -s -u admin:admin localhost:3000/api/datasources | jq -r '.[] | "\(.uid) \(.url)"'                   # prom http://localhost:9090
+    kubectl -n monitoring edit configmap grafana-datasources
+    #   uid: prometheus
+    #   url: http://prometheus.monitoring.svc:9090
+    kubectl -n monitoring rollout restart deploy/grafana
+    kubectl -n monitoring rollout status deploy/grafana
+    curl -s -u admin:admin localhost:3000/api/datasources/uid/prometheus/health    # "status": "OK"
+    ```
+  setup: |
+    prom_install
+    podinfo_app shop shop 2
+    podinfo_monitor shop shop
+    podinfo_load shop shop
+    graf_provider
+    mkdir -p $KL_STATE/g
+    cat >$KL_STATE/g/prometheus.yaml <<'EOF'
+    apiVersion: 1
+    datasources:
+    - name: Prometheus
+      uid: prom
+      type: prometheus
+      access: proxy
+      url: http://localhost:9090
+      isDefault: true
+      jsonData:
+        timeInterval: 15s
+    EOF
+    cat >$KL_STATE/g/shop.json <<'EOF'
+    {
+      "uid": "shop",
+      "title": "Shop overview",
+      "schemaVersion": 41,
+      "time": {"from": "now-15m", "to": "now"},
+      "refresh": "30s",
+      "panels": [
+        {"id": 1, "type": "timeseries", "title": "Requests per second", "gridPos": {"x": 0, "y": 0, "w": 16, "h": 8},
+         "datasource": {"type": "prometheus", "uid": "prometheus"},
+         "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"},
+                      "expr": "sum(rate(http_requests_total{namespace=\"shop\"}[$__rate_interval]))"}]},
+        {"id": 2, "type": "stat", "title": "Pods up", "gridPos": {"x": 16, "y": 0, "w": 8, "h": 8},
+         "datasource": {"type": "prometheus", "uid": "prometheus"},
+         "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"},
+                      "expr": "sum(up{namespace=\"shop\"})"}]}
+      ]
+    }
+    EOF
+    kubectl -n monitoring create configmap grafana-datasources --from-file=prometheus.yaml=$KL_STATE/g/prometheus.yaml --dry-run=client -o yaml | kapply
+    kubectl -n monitoring create configmap grafana-dashboards --from-file=shop.json=$KL_STATE/g/shop.json --dry-run=client -o yaml | kapply
+    graf_install
+    kubectl -n monitoring get cm grafana-dashboards -o json | jq -S .data | sha256sum >$KL_STATE/dash.sum
+    kubectl -n monitoring get deploy grafana -o json | jq -S .spec.template.spec.volumes | sha256sum >$KL_STATE/vols.sum
+  check: |
+    check_eq "the dashboards ConfigMap is unchanged" "$(kubectl -n monitoring get cm grafana-dashboards -o json 2>/dev/null | jq -S .data | sha256sum)" "$(cat $KL_STATE/dash.sum)"
+    check_eq "Grafana still mounts the same ConfigMaps" "$(kubectl -n monitoring get deploy grafana -o json 2>/dev/null | jq -S .spec.template.spec.volumes | sha256sum)" "$(cat $KL_STATE/vols.sum)"
+    check "Grafana is up" 'wait_deploy monitoring grafana 120 && eventually 60 "graf_api /api/health >/dev/null"'
+    # wait for Grafana only when the provisioning file could give it what the check looks for
+    w=0; kubectl -n monitoring get cm grafana-datasources -o json 2>/dev/null | jq -r '.data[]' | grep -Eq 'uid: *"?prometheus"?\s*$' && w=60
+    check "a datasource with uid prometheus exists" 'eventually $w "graf_api /api/datasources/uid/prometheus >/dev/null"'
+    # right after a rollout the Service can still route to the old pod for a moment: retry
+    ds=; for i in $(seq $((w > 0 ? 10 : 1))); do ds=$(graf_api /api/datasources/uid/prometheus) && [ -n "$ds" ] && break; sleep 2; done
+    check "it comes from the provisioning files, not the UI" '[ "$(jq -r .readOnly <<<"$ds")" = true ]'
+    [ -n "$ds" ] || w=0
+    check "Grafana's health check of it passes" 'eventually $((w / 2)) "graf_ds_ok prometheus"'
+    graf_ds_ok prometheus || w=0
+    check "the panel Requests per second has data" 'eventually $((w + 30)) "graf_has_data shop \"Requests per second\""'
+    check "the panel Pods up has data" 'eventually $((w / 2)) "graf_has_data shop \"Pods up\""'
+  solve: |
+    kubectl -n monitoring get cm grafana-datasources -o json |
+      jq '.data["prometheus.yaml"] |= (sub("uid: prom\n"; "uid: prometheus\n") | sub("http://localhost:9090"; "http://prometheus.monitoring.svc:9090"))' |
+      kubectl apply -f - >/dev/null
+    kubectl -n monitoring rollout restart deploy/grafana >/dev/null
+    kubectl -n monitoring rollout status deploy/grafana --timeout=180s >/dev/null
+
 # ===== Advanced =====
 
 - id: k8s-416
@@ -847,6 +1020,180 @@ exercises:
       "spec": {"podTargetLabels": ["team"],
                "endpoints": [{"port": "http", "path": "/metrics", "interval": "15s",
                               "metricRelabelings": [{"sourceLabels": ["__name__"], "regex": "go_.*", "action": "drop"}]}]}}' >/dev/null
+
+- id: k8s-433
+  title: Three blank panels, three different reasons
+  difficulty: 3
+  kind: fix
+  tags: [grafana, promql, dashboards, variables, rate]
+  tutorial: |
+    **What you're learning.** The three most common reasons a Grafana panel stays empty while the datasource is fine: a label the series doesn't have, a `rate()` window that's too short, and a dashboard variable that doesn't exist.
+
+    ### How a panel's query is built
+
+    Before a query leaves Grafana, it is **interpolated**:
+
+    | You write | Grafana sends |
+    |---|---|
+    | `$job`, `${job}` | the current value of the dashboard **variable** `job` |
+    | `$__rate_interval` | a window that always holds enough samples for `rate()`: at least 4 × the scrape interval |
+    | `$__interval` | the time between two points on the graph |
+
+    A variable name that doesn't exist is **not** an error: `$team` stays the literal text `$team`, so `team="$team"` matches nothing.
+
+    ### Labels: what the series really carries
+
+    A ServiceMonitor target gets `namespace`, `service`, `pod`, `container`, `endpoint`, `instance` and `job` (the Service's name). **Pod labels such as `app` are not copied** unless relabeling adds them. Ask Prometheus what a series really looks like:
+
+    ```bash
+    curl -s localhost:9090/api/v1/series --data-urlencode 'match[]=node_cpu_seconds_total{namespace="infra"}' | jq '.data[0]'
+    ```
+    ```text
+    { "__name__": "node_cpu_seconds_total", "container": "exporter", "endpoint": "metrics", "instance": "10.244.1.7:9100",
+      "job": "node-exporter", "namespace": "infra", "pod": "node-exporter-x2b9q", "service": "node-exporter", ... }
+    ```
+
+    ### Why `rate(x[15s])` is empty
+
+    `rate()` needs **two samples** inside the window. With a 15 s scrape interval, a 15 s window usually holds one, so most points come back empty. Use `$__rate_interval` (Grafana works it out from the datasource's `timeInterval`), or at least 4 × the scrape interval, e.g. `[1m]`.
+
+    ### Commands you'll use
+
+    ```bash
+    kubectl -n observability port-forward svc/grafana 3000:3000 >/dev/null &
+    # every panel's title and query
+    curl -s -u admin:admin localhost:3000/api/dashboards/uid/nodes | jq -r '.dashboard.panels[] | "\(.title)\n   \(.targets[].expr)"'
+    # the dashboard's variables
+    curl -s -u admin:admin localhost:3000/api/dashboards/uid/nodes | jq '.dashboard.templating.list[] | {name, current}'
+    ```
+    Test a query with the variables filled in by hand, straight against Prometheus, and take matchers away one at a time until something comes back.
+
+    In the UI, a panel's menu ➜ **Inspect ➜ Query** shows the query exactly as Grafana sent it, after interpolation.
+
+    ### Common mistakes
+
+    - Fixing one panel and assuming the others share the same bug.
+    - Hard-coding the namespace instead of using the variable: the dropdown then does nothing.
+    - Making the rate window huge (`[1h]`): it has data, but hides every spike.
+    - Editing the dashboard in the UI: it's provisioned from a file, so the change can't be saved (and would be lost anyway). Edit the ConfigMap.
+
+    ### Check your work
+
+    Each panel's query, sent as Grafana sends it, returns data; *Inspect ➜ Query* shows no `$` left.
+  scenario: |
+    The checkout team's Grafana dashboard **Checkout** (uid **`checkout`**,
+    ConfigMap **`grafana-dashboards`** in namespace **`monitoring`**, file
+    `checkout.json`) has three panels, and all three are blank:
+    **Request rate**, **Request rate by pod** and **p95 latency**. The
+    datasource is fine, and `checkout` (namespace **`checkout`**, scraped by a
+    ServiceMonitor every 15 s) is busy.
+
+    Fix the **dashboard** so all three panels show data:
+
+    - keep the three panel titles and the variable **`namespace`**, and keep each
+      panel's queries filtered by that variable;
+    - keep the metrics they draw (`http_requests_total`,
+      `http_request_duration_seconds_bucket`);
+    - no `rate()` window shorter than four scrape intervals;
+    - don't change the app, its Service or the ServiceMonitor.
+
+    Grafana re-reads the dashboard files every 10 seconds; a ConfigMap change takes up to
+    a minute to reach the pod. Grafana's admin is `admin` / `admin`.
+  hints:
+    - "Fill in the variable by hand and run each query against Prometheus (`svc/prometheus` in `monitoring`, port 9090). Which matcher makes it empty?"
+    - "Which labels does `http_requests_total{namespace=\"checkout\"}` really carry? Is there an `app`?"
+    - "With a 15 s scrape interval, how many samples does a `[15s]` window hold? And what is the variable called in `templating.list`?"
+  solution: |
+    ```bash
+    kubectl -n monitoring get cm grafana-dashboards -o jsonpath='{.data.checkout\.json}' | jq -r '.panels[] | "\(.title): \(.targets[].expr)"'
+    # Request rate:        ... app="checkout"   -> the series have no app label: use job="checkout" (or drop it)
+    # Request rate by pod: ... [15s]            -> $__rate_interval
+    # p95 latency:         ... namespace="$ns"  -> the variable is called namespace
+    kubectl -n monitoring get cm grafana-dashboards -o json |
+      jq '.data["checkout.json"] |= (gsub("app=\\\\\"checkout\\\\\""; "job=\\\"checkout\\\"") | gsub("\\[15s\\]"; "[$__rate_interval]") | gsub("\\$ns\\b"; "$namespace"))' |
+      kubectl apply -f -
+    ```
+    (Or `kubectl -n monitoring edit configmap grafana-dashboards` and change the three queries by hand.)
+  setup: |
+    prom_install
+    podinfo_app checkout checkout 2
+    podinfo_monitor checkout checkout
+    podinfo_load checkout checkout
+    graf_provider
+    mkdir -p $KL_STATE/g
+    cat >$KL_STATE/g/prometheus.yaml <<'EOF'
+    apiVersion: 1
+    datasources:
+    - name: Prometheus
+      uid: prometheus
+      type: prometheus
+      access: proxy
+      url: http://prometheus.monitoring.svc:9090
+      isDefault: true
+      jsonData:
+        timeInterval: 15s
+    EOF
+    cat >$KL_STATE/g/checkout.json <<'EOF'
+    {
+      "uid": "checkout",
+      "title": "Checkout",
+      "schemaVersion": 41,
+      "time": {"from": "now-15m", "to": "now"},
+      "refresh": "30s",
+      "templating": {"list": [
+        {"name": "namespace", "label": "Namespace", "type": "query",
+         "datasource": {"type": "prometheus", "uid": "prometheus"},
+         "definition": "label_values(up, namespace)",
+         "query": {"query": "label_values(up, namespace)", "refId": "ns"},
+         "current": {"text": "checkout", "value": "checkout"}, "refresh": 1}
+      ]},
+      "panels": [
+        {"id": 1, "type": "timeseries", "title": "Request rate", "gridPos": {"x": 0, "y": 0, "w": 12, "h": 8},
+         "datasource": {"type": "prometheus", "uid": "prometheus"},
+         "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"},
+                      "expr": "sum(rate(http_requests_total{namespace=\"$namespace\", app=\"checkout\"}[$__rate_interval]))"}]},
+        {"id": 2, "type": "timeseries", "title": "Request rate by pod", "gridPos": {"x": 12, "y": 0, "w": 12, "h": 8},
+         "datasource": {"type": "prometheus", "uid": "prometheus"},
+         "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"},
+                      "expr": "sum by (pod) (rate(http_requests_total{namespace=\"$namespace\"}[15s]))", "legendFormat": "{{pod}}"}]},
+        {"id": 3, "type": "timeseries", "title": "p95 latency", "gridPos": {"x": 0, "y": 8, "w": 24, "h": 8},
+         "datasource": {"type": "prometheus", "uid": "prometheus"},
+         "fieldConfig": {"defaults": {"unit": "s"}, "overrides": []},
+         "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"},
+                      "expr": "histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{namespace=\"$ns\"}[$__rate_interval])))"}]}
+      ]
+    }
+    EOF
+    kubectl -n monitoring create configmap grafana-datasources --from-file=prometheus.yaml=$KL_STATE/g/prometheus.yaml --dry-run=client -o yaml | kapply
+    kubectl -n monitoring create configmap grafana-dashboards --from-file=checkout.json=$KL_STATE/g/checkout.json --dry-run=client -o yaml | kapply
+    graf_install
+    jq -r '.panels[] | "\(.title)\t\(.targets[0].expr)"' $KL_STATE/g/checkout.json >$KL_STATE/orig.tsv
+    kubectl -n checkout get deploy,svc checkout -o json | jq -S '[.items[] | {kind, spec: (.spec | del(.clusterIP, .clusterIPs))}]' | sha256sum >$KL_STATE/app.sum
+    kubectl -n checkout get servicemonitor checkout -o json | jq -S .spec | sha256sum >$KL_STATE/sm.sum
+  check: |
+    check_eq "the app and its Service are unchanged" "$(kubectl -n checkout get deploy,svc checkout -o json 2>/dev/null | jq -S '[.items[] | {kind, spec: (.spec | del(.clusterIP, .clusterIPs))}]' | sha256sum)" "$(cat $KL_STATE/app.sum)"
+    check_eq "the ServiceMonitor is unchanged" "$(kubectl -n checkout get servicemonitor checkout -o json 2>/dev/null | jq -S .spec | sha256sum)" "$(cat $KL_STATE/sm.sum)"
+    d=$(kubectl -n monitoring get cm grafana-dashboards -o json 2>/dev/null | jq -r '.data["checkout.json"] // empty')
+    q() { jq -r --arg t "$1" '[.panels[] | select(.title == $t) | .targets[].expr] | join("\n")' <<<"$d" 2>/dev/null; }
+    check "checkout.json is still valid JSON with uid checkout" '[ "$(jq -r .uid <<<"$d" 2>/dev/null)" = checkout ]'
+    check "the variable namespace is still there" 'jq -e "[.templating.list[].name] | index(\"namespace\")" <<<"$d" >/dev/null 2>&1'
+    for t in "Request rate" "Request rate by pod" "p95 latency"; do
+      e=$(q "$t")
+      check "panel \"$t\" still exists, filtered by \$namespace" '[ -n "$e" ] && grep -Eq "namespace *= *\"(\\\$namespace|\\\$\\{namespace\\})\"" <<<"$e"'
+    done
+    check "Request rate and Request rate by pod still draw http_requests_total" 'q "Request rate" | grep -q http_requests_total && q "Request rate by pod" | grep -q http_requests_total'
+    check "p95 latency still draws http_request_duration_seconds_bucket" 'q "p95 latency" | grep -q http_request_duration_seconds_bucket'
+    short=$(jq -r '[.panels[].targets[].expr] | join("\n")' <<<"$d" 2>/dev/null | grep -oE '\[[0-9]+(ms|s)\]' | tr -d '[]s' | awk '$1 < 60' | head -1)
+    check "no rate() window shorter than 4 x 15 s" '[ -z "$short" ]'
+    check "Grafana loaded your version of the dashboard" 'eventually 120 "[ \"\$(graf_api /api/dashboards/uid/checkout | jq -S .dashboard.panels[].targets[].expr | sha256sum)\" = \"\$(jq -S .panels[].targets[].expr <<<\"\$d\" | sha256sum)\" ]"'
+    for t in "Request rate" "Request rate by pod" "p95 latency"; do
+      w=60; [ "$(q "$t")" = "$(awk -F'\t' -v t="$t" '$1 == t {print $2}' $KL_STATE/orig.tsv)" ] && w=0   # unchanged: no need to wait
+      check "panel \"$t\" has data in Grafana" "eventually $w 'graf_has_data checkout \"$t\"'"
+    done
+  solve: |
+    kubectl -n monitoring get cm grafana-dashboards -o json |
+      jq '.data["checkout.json"] |= (gsub("app=\\\\\"checkout\\\\\""; "job=\\\"checkout\\\"") | gsub("\\[15s\\]"; "[$__rate_interval]") | gsub("\\$ns\\b"; "$namespace"))' |
+      kubectl apply -f - >/dev/null
 
 # ===== Capstone =====
 

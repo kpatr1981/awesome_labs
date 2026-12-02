@@ -15,4 +15,9 @@ done
 # containerd doesn't know about it until a lab configures it.
 echo "==> installing gVisor (runsc)"
 bash -c 'source /opt/kubelab/lib.sh; gv_install' || echo "==> could not install gVisor: the RuntimeClass exercises install it when they start"
+# cosign for the image-signing labs (the control plane is where the learner works)
+if [ "$(hostname)" = controlplane ]; then
+  echo "==> installing cosign"
+  bash -c 'source /opt/kubelab/lib.sh; cosign_install' || echo "==> could not install cosign: the image-signing exercises install it when they start"
+fi
 exit 0

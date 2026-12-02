@@ -1210,6 +1210,380 @@ exercises:
     kubectl wait --for=condition=Ready clusterpolicy/sync-registry-secret --timeout=60s >/dev/null
     eventually 90 'kubectl -n team-blue get secret registry-pull >/dev/null 2>&1'
 
+- id: k8s-437
+  title: Only signed images in prod
+  difficulty: 4
+  kind: build
+  tags: [kyverno, cosign, signing, supply-chain, verifyimages]
+  tutorial: |
+    **What you're learning.** How to sign a container image with **cosign** and make Kyverno refuse, at admission, any image in a namespace that isn't signed by your key, and pin the ones it admits to the exact digest that was signed.
+
+    ### Why sign images
+
+    A tag like `web:1.4` is a **pointer**: whoever can push to the registry can point it at other content. A **signature** binds *your key* to *one digest* (the hash of the image manifest). If the cluster checks the signature before it runs anything, an image pushed by someone without the key is refused, even under a familiar tag.
+
+    ```text
+    you ── cosign sign --key cosign.key ──► registry: web@sha256:ab12... + signature (a separate OCI object)
+    kubectl run ... image: web:1.4 ──► Kyverno: resolve tag ➜ digest ➜ find a signature by cosign.pub?
+                                               yes ➜ admit, rewrite the image to web:1.4@sha256:ab12...
+                                               no  ➜ refuse
+    ```
+
+    ### cosign with a key
+
+    ```bash
+    mkdir -p ~/keys && cd ~/keys
+    COSIGN_PASSWORD= cosign generate-key-pair          # cosign.key (keep it secret) + cosign.pub (share it)
+    D=$(curl -sI -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+          localhost:30500/v2/team/api/manifests/3.2 | tr -d '\r' | awk -F': ' 'tolower($1)=="docker-content-digest"{print $2}')
+    COSIGN_PASSWORD= cosign sign --key cosign.key -y \
+      --tlog-upload=false --use-signing-config=false --new-bundle-format=false \
+      localhost:30500/team/api@$D
+    cosign verify --key cosign.pub --insecure-ignore-tlog=true localhost:30500/team/api:3.2
+    ```
+    - Sign the **digest**, not the tag: then you know exactly what you signed.
+    - The lab has no internet and no transparency log (Rekor), so upload nothing to one (`--tlog-upload=false --use-signing-config=false`).
+    - `--new-bundle-format=false` writes the classic signature (a tag `sha256-<digest>.sig` in the same repository). Kyverno's `verifyImages` in this version only finds that format.
+    - The registry here is `localhost:30500` on every node; it speaks plain HTTP, which cosign, containerd and Kyverno allow for `localhost`.
+
+    ### The Kyverno rule
+
+    ```yaml
+    apiVersion: kyverno.io/v1
+    kind: ClusterPolicy
+    metadata:
+      name: signed-only
+    spec:
+      webhookConfiguration:
+        timeoutSeconds: 15              # verifying talks to the registry: give it time
+      rules:
+      - name: check-signature
+        match:
+          any:
+          - resources:
+              kinds: [Pod]              # Deployments etc. are covered by autogen rules
+              namespaces: [staging]
+        verifyImages:
+        - imageReferences: ["localhost:30500/*"]
+          failureAction: Enforce
+          mutateDigest: true            # rewrite web:1.4 to web:1.4@sha256:...
+          verifyDigest: true
+          attestors:
+          - entries:
+            - keys:
+                publicKeys: |-
+                  -----BEGIN PUBLIC KEY-----
+                  ...
+                  -----END PUBLIC KEY-----
+                rekor: {ignoreTlog: true}
+                ctlog: {ignoreSCT: true}
+    ```
+    Images that don't match `imageReferences` aren't checked by this rule. If everything in a namespace must come from your registry, add a second rule that refuses other registries.
+
+    ### Commands you'll use
+
+    ```bash
+    kubectl -n staging run t --image=localhost:30500/team/api:3.2 --dry-run=server -o jsonpath='{.spec.containers[0].image}'
+    #   localhost:30500/team/api:3.2@sha256:ab12...                (admitted and pinned)
+    kubectl -n staging run t --image=localhost:30500/team/api:3.3 --dry-run=server
+    #   ... check-signature: 'failed to verify image ...: .attestors[0].entries[0].keys: no signatures found'
+    curl -s localhost:30500/v2/team/api/tags/list                    # signatures show up as sha256-....sig tags
+    ```
+
+    ### Common mistakes
+
+    - Signing the tag after someone moved it: you just vouched for their image.
+    - Committing or pasting **cosign.key**: only the `.pub` goes into the policy.
+    - The public key's lines not indented under `publicKeys: |-`.
+    - Leaving `failureAction: Audit`: everything is still admitted.
+
+    ### Check your work
+
+    A pod with your signed image is admitted with `@sha256:` added; the unsigned image and one signed with somebody else's key are refused.
+  scenario: |
+    The lab registry **`localhost:30500`** holds the team's images:
+    **`shop/web:1.0`** (built by your pipeline) and **`shop/api:2.0`** (pushed by
+    someone, nobody knows who). There is also **`shop/tools:1.0`**, signed by a key
+    that isn't yours. Kyverno is installed and `cosign` is on this machine.
+
+    1. Create a cosign key pair **without a password** in **`/lab/cosign/`**
+       (`cosign.key`, `cosign.pub`) and **sign `shop/web:1.0`** by its digest.
+    2. Write a ClusterPolicy **`signed-images`** that, for **Pods in namespace
+       `prod`**, verifies every image from `localhost:30500/*` against **your
+       public key**, refuses (`Enforce`) the ones that aren't signed by it, and
+       pins admitted images to their digest (`mutateDigest`).
+
+    Other namespaces are not affected. Save the policy as **`/lab/signed-images.yaml`**.
+  hints:
+    - "Get the digest with the tutorial's `curl -sI ... | awk` line, then `cosign sign --key /lab/cosign/cosign.key ... localhost:30500/shop/web@sha256:...` with the three flags from the tutorial."
+    - "`cosign verify --key /lab/cosign/cosign.pub --insecure-ignore-tlog=true localhost:30500/shop/web:1.0` proves the signature is there before Kyverno looks."
+    - "The policy needs `rekor: {ignoreTlog: true}` and `ctlog: {ignoreSCT: true}`: there's no transparency log here. Wait until `kubectl get clusterpolicy signed-images` says Ready."
+  solution: |
+    ```bash
+    mkdir -p /lab/cosign && cd /lab/cosign && COSIGN_PASSWORD= cosign generate-key-pair
+    D=$(curl -sI -H 'Accept: application/vnd.oci.image.manifest.v1+json' localhost:30500/v2/shop/web/manifests/1.0 |
+        tr -d '\r' | awk -F': ' 'tolower($1)=="docker-content-digest"{print $2}')
+    COSIGN_PASSWORD= cosign sign --key cosign.key -y --tlog-upload=false --use-signing-config=false \
+      --new-bundle-format=false localhost:30500/shop/web@$D
+    { cat <<'EOF'
+    apiVersion: kyverno.io/v1
+    kind: ClusterPolicy
+    metadata:
+      name: signed-images
+    spec:
+      webhookConfiguration:
+        timeoutSeconds: 15
+      rules:
+      - name: check-signature
+        match:
+          any:
+          - resources:
+              kinds: [Pod]
+              namespaces: [prod]
+        verifyImages:
+        - imageReferences: ["localhost:30500/*"]
+          failureAction: Enforce
+          mutateDigest: true
+          verifyDigest: true
+          attestors:
+          - entries:
+            - keys:
+                publicKeys: |-
+    EOF
+      sed 's/^/                  /' /lab/cosign/cosign.pub
+      printf '            rekor: {ignoreTlog: true}\n            ctlog: {ignoreSCT: true}\n'
+    } >/lab/signed-images.yaml
+    kubectl apply -f /lab/signed-images.yaml
+    kubectl -n prod run t --image=localhost:30500/shop/web:1.0 --dry-run=server -o jsonpath='{.spec.containers[0].image}'
+    ```
+  setup: |
+    cosign_install
+    kyverno_install
+    kreg_start
+    k_ns prod; k_ns dev
+    kreg_push nginx:1.27-alpine shop/web:1.0 >/dev/null
+    kreg_push httpd:2.4-alpine shop/api:2.0 >/dev/null
+    t=$(kreg_push busybox:1.37 shop/tools:1.0)
+    kreg_keypair $KL_STATE/other
+    kreg_sign $KL_STATE/other/cosign.key localhost:30500/shop/tools@$t
+    mkdir -p /lab/cosign && chown "$(lab_user):" /lab/cosign
+  check: |
+    check "your key pair is in /lab/cosign" '[ -s /lab/cosign/cosign.key ] && [ -s /lab/cosign/cosign.pub ]'
+    check "shop/web:1.0 carries a signature by your key" 'cosign verify --key /lab/cosign/cosign.pub --insecure-ignore-tlog=true localhost:30500/shop/web:1.0 >/dev/null 2>&1'
+    check "ClusterPolicy signed-images is Ready" 'kyv_ready signed-images 60'
+    pol=$(kubectl get clusterpolicy signed-images -o json 2>/dev/null)
+    pub=$(jq -r '[.spec.rules[].verifyImages[]?.attestors[]?.entries[]?.keys.publicKeys // empty] | join("\n")' <<<"$pol" 2>/dev/null | tr -d ' \n')
+    check "it verifies with your public key, and only that" '[ -n "$pub" ] && [ "$pub" = "$(tr -d " \n" </lab/cosign/cosign.pub 2>/dev/null)" ]'
+    check "it enforces" '[ "$(jq -r "[.spec.rules[].verifyImages[]? | .failureAction // .validationFailureAction // \"Audit\"] | unique | join(\",\")" <<<"$pol")" = Enforce ]'
+    check "/lab/signed-images.yaml is saved" '[ -s /lab/signed-images.yaml ]'
+    web=$(kreg_digest shop/web 1.0)
+    img=$(kubectl -n prod run kl-web --image=localhost:30500/shop/web:1.0 --dry-run=server -o jsonpath='{.spec.containers[0].image}' 2>/dev/null)
+    check_eq "a pod with the signed shop/web:1.0 is admitted in prod, pinned to its digest" "$img" "localhost:30500/shop/web:1.0@$web"
+    check "the unsigned shop/api:2.0 is refused in prod" 'KYV_WAIT=20 kyv_denied signed-images prod kl-api --image=localhost:30500/shop/api:2.0'
+    check "shop/tools:1.0, signed by another key, is refused in prod" 'KYV_WAIT=20 kyv_denied signed-images prod kl-tools --image=localhost:30500/shop/tools:1.0'
+    check "a Deployment with an unsigned image is refused in prod too" 'eventually 20 "kubectl -n prod create deploy kl-d --image=localhost:30500/shop/api:2.0 --dry-run=server 2>&1 >/dev/null | grep -q signed-images"'
+    check "namespace dev is not affected" 'kyv_allowed dev kl-api --image=localhost:30500/shop/api:2.0'
+  solve: |
+    mkdir -p /lab/cosign && cd /lab/cosign && COSIGN_PASSWORD= cosign generate-key-pair >/dev/null 2>&1
+    D=$(curl -sI -H 'Accept: application/vnd.oci.image.manifest.v1+json' localhost:30500/v2/shop/web/manifests/1.0 |
+        tr -d '\r' | awk -F': ' 'tolower($1)=="docker-content-digest"{print $2}')
+    COSIGN_PASSWORD= cosign sign --key cosign.key -y --tlog-upload=false --use-signing-config=false \
+      --new-bundle-format=false localhost:30500/shop/web@$D >/dev/null 2>&1
+    { cat <<'EOF'
+    apiVersion: kyverno.io/v1
+    kind: ClusterPolicy
+    metadata:
+      name: signed-images
+    spec:
+      webhookConfiguration:
+        timeoutSeconds: 15
+      rules:
+      - name: check-signature
+        match:
+          any:
+          - resources:
+              kinds: [Pod]
+              namespaces: [prod]
+        verifyImages:
+        - imageReferences: ["localhost:30500/*"]
+          failureAction: Enforce
+          mutateDigest: true
+          verifyDigest: true
+          attestors:
+          - entries:
+            - keys:
+                publicKeys: |-
+    EOF
+      sed 's/^/                  /' /lab/cosign/cosign.pub
+      printf '            rekor: {ignoreTlog: true}\n            ctlog: {ignoreSCT: true}\n'
+    } >/lab/signed-images.yaml
+    kubectl apply -f /lab/signed-images.yaml >/dev/null
+
+- id: k8s-438
+  title: Signed, yet refused
+  difficulty: 4
+  kind: fix
+  tags: [kyverno, cosign, signing, digests, troubleshooting]
+  tutorial: |
+    **What you're learning.** How to work out why Kyverno refuses an image that "is signed", and to tell a **harmless** reason (the signature is stored in a format the verifier can't read) from a **real** one (the tag no longer points at what was signed).
+
+    ### Signatures belong to digests
+
+    cosign signs a **manifest digest**. A tag is only looked up to find the digest:
+
+    ```text
+    web:2.0 ──(tag, can be moved)──► sha256:aaa...  ◄── signature (by the release key)
+    later: someone pushes web:2.0 again ──► sha256:bbb...   (no signature)
+    ```
+    Kyverno resolves the tag **now**, gets `sha256:bbb...`, and finds no signature for it. That's the policy **working**: what's behind the tag isn't what was reviewed and signed. The fix is not to sign the new content, but to deploy the **digest that was signed**: `web@sha256:aaa...` (or `web:2.0@sha256:aaa...`, where the digest wins).
+
+    ### Where signatures live
+
+    ```bash
+    curl -s localhost:30500/v2/team/app/tags/list | jq -r '.tags[]'
+    ```
+    ```text
+    3.0
+    sha256-6f1c...e2.sig        # classic cosign signature for digest sha256:6f1c...e2
+    sha256-9b0d...41            # cosign v3's newer "bundle" format (OCI referrers fallback tag)
+    ```
+    The tag names tell you **which digests have been signed**. Kyverno's `verifyImages` (ClusterPolicy) in this version reads only the classic `.sig` signatures, so an image signed with cosign v3's defaults is "unsigned" to it. Signing again with `--new-bundle-format=false` (same key, same digest) fixes that.
+
+    ### Commands you'll use
+
+    ```bash
+    D=$(curl -sI -H 'Accept: application/vnd.oci.image.manifest.v1+json' localhost:30500/v2/team/app/manifests/3.0 |
+        tr -d '\r' | awk -F': ' 'tolower($1)=="docker-content-digest"{print $2}')
+    echo $D                                                            # what the tag points at NOW
+    cosign verify --key release.pub --insecure-ignore-tlog=true localhost:30500/team/app@sha256:6f1c...e2
+    cosign tree localhost:30500/team/app@$D                            # what's attached to a digest
+    kubectl -n web describe rs | grep -A3 'Error creating'             # why pods don't appear
+    kubectl get policyreport -A                                        # what Kyverno recorded
+    ```
+
+    A Deployment is checked when it's applied (autogen rule) and its pods again when the ReplicaSet creates them. When an image is refused, the Deployment or its ReplicaSet records the reason.
+
+    ### Common mistakes
+
+    - Signing whatever the tag points at now with the release key "to unblock the deploy": you just approved an unreviewed image.
+    - Adding a second key or setting `failureAction: Audit` on the policy.
+    - Fixing one Deployment and assuming the other has the same problem.
+
+    ### Check your work
+
+    Both Deployments roll out, and each runs exactly the digest the release key signed.
+  scenario: |
+    Namespace **`prod`** only admits images signed by the release key (ClusterPolicy
+    **`signed-images`**, public key `/lab/release/release.pub`). The release pipeline
+    signed two images yesterday, **`shop/web:2.0`** and **`shop/api:3.1`**, but both
+    Deployments in `prod`, **`web`** and **`api`**, are stuck: Kyverno refuses
+    their images.
+
+    Find out why, separately for each, and get **both rolled out**:
+
+    - each must run exactly the image the **release key signed** (by digest);
+    - don't change the policy, and don't sign anything that wasn't reviewed: the
+      release key (`/lab/release/release.key`, no password) may only sign digests it
+      has signed before;
+    - keep the images in `localhost:30500/shop/`.
+  hints:
+    - "List each repository's tags (`curl -s localhost:30500/v2/shop/web/tags/list`): which digests have a signature, and in which format? Then compare with the digest each tag points at now."
+    - "One tag was moved after signing: deploy the signed digest instead (`kubectl -n prod set image deploy/web web=localhost:30500/shop/web@sha256:...`)."
+    - "The other was signed in cosign v3's new bundle format, which this Kyverno doesn't read: sign the same digest again with `--new-bundle-format=false`."
+  solution: |
+    ```bash
+    for r in web api; do echo "== $r"; curl -s localhost:30500/v2/shop/$r/tags/list | jq -r '.tags[]'; done
+    dig() { curl -sI -H 'Accept: application/vnd.oci.image.manifest.v1+json' localhost:30500/v2/shop/$1/manifests/$2 |
+            tr -d '\r' | awk -F': ' 'tolower($1)=="docker-content-digest"{print $2}'; }
+    dig web 2.0     # not the digest in the sha256-....sig tag: the tag was moved after signing
+    dig api 3.1     # this digest has a signature, but only in the new format (no .sig)
+
+    # web: deploy the digest the release key signed
+    signed=sha256:$(curl -s localhost:30500/v2/shop/web/tags/list | jq -r '.tags[] | select(endswith(".sig"))' | sed 's/^sha256-//; s/\.sig$//')
+    cosign verify --key /lab/release/release.pub --insecure-ignore-tlog=true localhost:30500/shop/web@$signed
+    kubectl -n prod set image deploy/web web=localhost:30500/shop/web@$signed
+
+    # api: same digest, signed again in the classic format
+    COSIGN_PASSWORD= cosign sign --key /lab/release/release.key -y --tlog-upload=false --use-signing-config=false \
+      --new-bundle-format=false localhost:30500/shop/api@$(dig api 3.1)
+    kubectl -n prod rollout restart deploy/api
+    ```
+  setup: |
+    cosign_install
+    kyverno_install
+    kreg_start
+    k_ns prod
+    mkdir -p /lab/release
+    kreg_keypair $KL_STATE/rel
+    cp $KL_STATE/rel/cosign.key /lab/release/release.key; cp $KL_STATE/rel/cosign.pub /lab/release/release.pub
+    chown -R "$(lab_user):" /lab/release; chmod 600 /lab/release/release.key
+    w=$(kreg_push nginx:1.27-alpine shop/web:2.0)
+    kreg_sign $KL_STATE/rel/cosign.key localhost:30500/shop/web@$w
+    a=$(kreg_push httpd:2.4-alpine shop/api:3.1)
+    kreg_sign $KL_STATE/rel/cosign.key localhost:30500/shop/api@$a new
+    # after signing, somebody pushes other content under the same web tag
+    kreg_push nginx:1.28-alpine shop/web:2.0 >/dev/null
+    printf '%s\n' "$w" >$KL_STATE/web; printf '%s\n' "$a" >$KL_STATE/api
+    # the Deployments exist from before the policy came in, scaled to zero
+    kubectl -n prod create deployment web --image=localhost:30500/shop/web:2.0 --replicas=0 >/dev/null
+    kubectl -n prod create deployment api --image=localhost:30500/shop/api:3.1 --replicas=0 >/dev/null
+    { cat <<'EOF'
+    apiVersion: kyverno.io/v1
+    kind: ClusterPolicy
+    metadata:
+      name: signed-images
+    spec:
+      webhookConfiguration:
+        timeoutSeconds: 15
+      rules:
+      - name: check-signature
+        match:
+          any:
+          - resources:
+              kinds: [Pod]
+              namespaces: [prod]
+        verifyImages:
+        - imageReferences: ["localhost:30500/*"]
+          failureAction: Enforce
+          mutateDigest: true
+          verifyDigest: true
+          attestors:
+          - entries:
+            - keys:
+                publicKeys: |-
+    EOF
+      sed 's/^/                  /' $KL_STATE/rel/cosign.pub
+      printf '            rekor: {ignoreTlog: true}\n            ctlog: {ignoreSCT: true}\n'
+    } | kapply
+    kyv_ready signed-images 90
+    kubectl get clusterpolicy signed-images -o json | jq -S .spec >$KL_STATE/policy.json
+    # now the release goes out: the ReplicaSets' pods are refused
+    sleep 5
+    kubectl -n prod scale deploy web api --replicas=1 >/dev/null
+  check: |
+    check_eq "the policy is unchanged" "$(kubectl get clusterpolicy signed-images -o json 2>/dev/null | jq -S .spec)" "$(cat $KL_STATE/policy.json)"
+    w=$(cat $KL_STATE/web); a=$(cat $KL_STATE/api)
+    check "nothing else was signed with the release key (the moved web:2.0 content is still unsigned)" '! cosign verify --key /lab/release/release.pub --insecure-ignore-tlog=true "localhost:30500/shop/web@$(kreg_digest shop/web 2.0)" >/dev/null 2>&1'
+    for n in web api; do
+      d=$(cat $KL_STATE/$n)
+      img=$(kj -n prod deploy $n '{.spec.template.spec.containers[0].image}')
+      check "Deployment $n runs the digest the release key signed" '[[ $img == localhost:30500/shop/$n*@$d ]]'
+      check "Deployment $n rolled out" 'wait_deploy prod $n 120'
+      # imageID can't tell: containerd reports any repo digest it already holds for the same
+      # content (docker.io/library/httpd@... here). A pod pinned to a digest runs exactly that
+      # content, so look at what the running pods are pinned to.
+      imgs=$(kubectl -n prod get pods -l app=$n -o json | jq -r '.items[] | select(.status.phase == "Running" and .metadata.deletionTimestamp == null) | .spec.containers[0].image')
+      check "its running pods are pinned to that digest, all of them" '[ -n "$imgs" ] && ! grep -v "@$d\$" <<<"$imgs"'
+    done
+  solve: |
+    dig() { curl -sI -H 'Accept: application/vnd.oci.image.manifest.v1+json' localhost:30500/v2/shop/$1/manifests/$2 |
+            tr -d '\r' | awk -F': ' 'tolower($1)=="docker-content-digest"{print $2}'; }
+    signed=sha256:$(curl -s localhost:30500/v2/shop/web/tags/list | jq -r '.tags[] | select(endswith(".sig"))' | sed 's/^sha256-//; s/\.sig$//')
+    kubectl -n prod set image deploy/web web=localhost:30500/shop/web@$signed >/dev/null
+    COSIGN_PASSWORD= cosign sign --key /lab/release/release.key -y --tlog-upload=false --use-signing-config=false \
+      --new-bundle-format=false localhost:30500/shop/api@$(dig api 3.1) >/dev/null 2>&1
+    kubectl -n prod rollout restart deploy/api >/dev/null
+
 # ===== Capstone =====
 
 - id: k8s-409
