@@ -72,7 +72,14 @@ var (
 	}
 	saveImageCmd = map[string]string{
 		rtDocker:     `docker save --platform "linux/$(dpkg --print-architecture)" "$REF"`,
-		rtContainerd: `ctr -n k8s.io images export --platform "linux/$(dpkg --print-architecture)" - "$REF"`,
+		// containerd doesn't download a layer whose snapshot another image already
+		// unpacked, so the image runs but can't be exported ("content digest ... not
+		// found"): fetch the missing blobs and export again. Into a file first, so a
+		// failed attempt writes nothing to stdout.
+		rtContainerd: `p="linux/$(dpkg --print-architecture)"; t=$(mktemp /var/tmp/kl-img.XXXXXX); trap 'rm -f "$t"' EXIT
+ctr -n k8s.io images export --platform "$p" "$t" "$REF" 2>/dev/null ||
+  { ctr -n k8s.io content fetch --platform "$p" "$REF" >/dev/null && ctr -n k8s.io images export --platform "$p" "$t" "$REF"; } || exit 1
+cat "$t"`,
 	}
 	loadImageCmd = map[string]string{
 		rtDocker:     `docker load -q >/dev/null`,
