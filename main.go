@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"awesome_labs/internal/book"
 	"awesome_labs/internal/config"
 	"awesome_labs/internal/doctor"
 	"awesome_labs/internal/exam"
@@ -66,6 +67,8 @@ usage:
                                   author tool: the release gate: list exercises new or changed since their last pass
   awesome_labs counts [-check] [files...]
                                   author tool: rewrite the exercise counts in README.md and docs/PENDING.md
+  awesome_labs book [-o dir] [-format html,md] [tracks...]
+                                  write the book: every tutorial and lab, by track and module (default dir: book)
   awesome_labs lint                    validate all exercise files
   awesome_labs notebook <id>           author tool: print the starter notebook start writes for a notebook exercise
   awesome_labs doctor [--fix]          check this machine and awesome_labs for the usual trouble
@@ -114,7 +117,7 @@ func run(args []string) error {
 	// sync, which only work inside /lab of a running VM
 	cmd := args[0]
 	switch cmd {
-	case "-h", "--help", "help", "lint", "list", "show", "status", "paths", "shell", "code", "sync", "doctor", "version", "notebook", "verified", "counts":
+	case "-h", "--help", "help", "lint", "list", "show", "status", "paths", "shell", "code", "sync", "doctor", "version", "notebook", "verified", "counts", "book":
 	default:
 		if cmd == "verify" && localVerify(args[1:]) {
 			break // no VMs: verify -local runs beside the app
@@ -357,6 +360,8 @@ func run(args []string) error {
 		return verifiedCmd(cat, rest)
 	case "counts":
 		return countsCmd(cat, rest)
+	case "book":
+		return bookCmd(cat, paths, rest)
 	case "web":
 		notes, err := progress.OpenNotes(mgr.StateDir)
 		if err != nil {
@@ -778,6 +783,36 @@ func examCmd(store *exam.Store, cat *exercise.Catalog, args []string) error {
 		}
 	default:
 		return fmt.Errorf("unknown exam action %q", action)
+	}
+	return nil
+}
+
+func bookCmd(cat *exercise.Catalog, paths []*exercise.Path, args []string) error {
+	fset := flag.NewFlagSet("book", flag.ContinueOnError)
+	out := fset.String("o", "book", "output directory (html/ and md/ are written in it)")
+	format := fset.String("format", "html,md", "what to write: html, md or both")
+	if err := fset.Parse(args); err != nil {
+		return err
+	}
+	o := book.Options{Dir: *out, Tracks: fset.Args(), Paths: paths, Version: version}
+	for _, f := range strings.Split(*format, ",") {
+		switch strings.TrimSpace(f) {
+		case "html":
+			o.HTML = true
+		case "md", "markdown":
+			o.MD = true
+		default:
+			return fmt.Errorf("book: unknown format %q (html, md)", f)
+		}
+	}
+	if err := book.Write(cat, o); err != nil {
+		return err
+	}
+	if o.HTML {
+		fmt.Printf("book: open %s\n", filepath.Join(*out, "html", "index.html"))
+	}
+	if o.MD {
+		fmt.Printf("book: Markdown in %s\n", filepath.Join(*out, "md"))
 	}
 	return nil
 }

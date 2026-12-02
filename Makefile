@@ -6,7 +6,7 @@ PLATFORMS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
 # No cgo: the binary doesn't depend on the build machine's C library.
 export CGO_ENABLED := 0
 
-.PHONY: build lint verified docs install release clean
+.PHONY: build lint verified docs book install release clean
 build:
 	go build -ldflags="$(LDFLAGS)" -o $(BIN) .
 
@@ -21,6 +21,10 @@ verified: build
 # Rewrite the exercise counts in README.md and docs/PENDING.md.
 docs: build
 	./$(BIN) counts
+
+# The book: every tutorial and lab, by track and module, as HTML (book/html) and Markdown (book/md).
+book: build
+	./$(BIN) book -o book
 
 install: build
 	install -m 0755 $(BIN) /usr/local/bin/$(BIN)
@@ -45,4 +49,4 @@ release: build
 
 clean:
 	rm -f $(BIN)
-	rm -rf dist
+	rm -rf dist book

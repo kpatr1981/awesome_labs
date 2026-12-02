@@ -126,6 +126,12 @@ awesome_labs             # opens the labs in your web browser
 `make build` produces a single static binary with the exercises built in. `make release`
 builds one for Linux and macOS on x86-64 and ARM into `dist/`, with checksums.
 
+`make book` writes **the book**: every tutorial followed by its lab, one part per track and one
+chapter per module, with the hints and solutions at the end of each part. Open
+`book/html/index.html` to read it in a browser (it prints to PDF cleanly, a module per chapter),
+or take the Markdown in `book/md/` to pandoc for an EPUB or a typeset PDF. `awesome_labs book -o DIR
+[-format html,md] [tracks...]` does the same for chosen tracks.
+
 ## Using awesome_labs
 
 `awesome_labs` (the same as `awesome_labs web`) serves the labs as a web page on
