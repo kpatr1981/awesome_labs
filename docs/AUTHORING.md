@@ -97,6 +97,12 @@ pointing back to the exercises that taught each piece. Tutorials are not in
    snapshotted paths, sysctls, kube-system edits) must register a clean-up with
    `on_reset 'command'` in `setup`.
 5. Prefer pre-pulled images (`vms/kit/images.txt`). Don't use `:latest`.
+6. A process a script leaves running must not hold the script's output open, or the
+   runner waits for it forever. Start it as `(cd /; setsid CMD >/dev/null 2>&1 </dev/null &)`.
+   Avoid `(cd / && setsid CMD ... &)`: there the `&` backgrounds the whole `&&` list, so an
+   extra subshell keeps the script's stdout and waits for `CMD`.
+7. A check must never `exit` early: the verdict comes from `kl_finish` at its end, and
+   `exit 0` before it counts as a pass. Guard later checks with `if ...; then ... fi`.
 
 ## Verifying and releasing
 
