@@ -1,0 +1,57 @@
+// The fulfilment worker: reserve stock, wait for the payment, ship.
+package main
+
+import (
+	"context"
+	"log"
+	"time"
+
+	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/worker"
+	"go.temporal.io/sdk/workflow"
+)
+
+const taskQueue = "fulfil-go"
+
+func step(ctx context.Context, name, order string) error {
+	return shopPost(ctx, "/step/"+name, "", map[string]any{"run": order}, nil)
+}
+
+// CheckFraud asks the fraud service about an order.
+func CheckFraud(ctx context.Context, order string) error { return step(ctx, "fraud", order) }
+
+// Reserve puts the order's items aside.
+func Reserve(ctx context.Context, order string) error { return step(ctx, "reserve", order) }
+
+// Ship hands the order to the courier.
+func Ship(ctx context.Context, order string) error { return step(ctx, "ship", order) }
+
+func Fulfil(ctx workflow.Context, order string) (string, error) {
+	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{StartToCloseTimeout: 10 * time.Second})
+	// NEW (ticket SHOP-812): run CheckFraud before Reserve for new orders.
+	if err := workflow.ExecuteActivity(ctx, Reserve, order).Get(ctx, nil); err != nil {
+		return "", err
+	}
+	workflow.GetSignalChannel(ctx, "paid").Receive(ctx, nil)
+	if err := workflow.ExecuteActivity(ctx, Ship, order).Get(ctx, nil); err != nil {
+		return "", err
+	}
+	return "shipped " + order, nil
+}
+
+func main() {
+	c, err := client.Dial(client.Options{HostPort: "127.0.0.1:7233"})
+	if err != nil {
+		log.Fatalln("connecting to Temporal:", err)
+	}
+	defer c.Close()
+	w := worker.New(c, taskQueue, worker.Options{})
+	w.RegisterWorkflow(Fulfil)
+	w.RegisterActivity(CheckFraud)
+	w.RegisterActivity(Reserve)
+	w.RegisterActivity(Ship)
+	log.Println("worker polling task queue", taskQueue)
+	if err := w.Run(worker.InterruptCh()); err != nil {
+		log.Fatalln(err)
+	}
+}

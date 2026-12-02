@@ -1,0 +1,846 @@
+track: programming
+module: Durable agent graphs with LangGraph
+profile: docker
+order: 14
+exercises:
+
+# ===== Beginner =====
+
+- id: prog-160
+  title: A LangGraph job that survives a crash
+  difficulty: 2
+  kind: build
+  tags: [langgraph, checkpoints, durability, python, agents]
+  tutorial: |
+    **What you're learning.** How LangGraph runs a job as a graph of steps, and how a **checkpointer** lets a job that crashed carry on where it stopped instead of starting again.
+
+    ### LangGraph from zero
+
+    **LangGraph** runs an agent or a pipeline as a **graph**: **nodes** are Python functions that take the **state** (a dict) and return the keys they change; **edges** say which node runs next.
+
+    ```python
+    class State(TypedDict, total=False):
+        ticket: str
+        summary: str
+
+    def summarise(state: State) -> State:
+        return {"summary": model.summarise(state["ticket"])}    # only the keys it changes
+
+    builder = StateGraph(State)
+    builder.add_node("summarise", summarise)
+    builder.add_node("file", file_it)
+    builder.add_edge(START, "summarise")
+    builder.add_edge("summarise", "file")
+    builder.add_edge("file", END)
+    graph = builder.compile()
+    graph.invoke({"ticket": "T-17"})          # runs summarise, then file; returns the final state
+    ```
+    LLM agents are graphs like this; the expensive steps are model calls. Here the "model" is a shop service, so the lab runs without one.
+
+    ### Checkpoints: memory between runs
+
+    Compile with a **checkpointer** and LangGraph saves the state after **every node**, under a **thread id** you choose (one thread per job, conversation or ticket):
+
+    ```python
+    from langgraph.checkpoint.sqlite import SqliteSaver
+
+    with SqliteSaver.from_conn_string("/data/tickets.db") as saver:
+        graph = builder.compile(checkpointer=saver)
+        config = {"configurable": {"thread_id": "T-17"}}
+        snap = graph.get_state(config)        # what's saved for this thread
+        if snap.next:                         # nodes still to run: it stopped half way
+            final = graph.invoke(None, config, durability="sync")        # None = carry on
+        elif snap.values:                     # finished before
+            final = snap.values
+        else:                                 # never started
+            final = graph.invoke({"ticket": "T-17"}, config, durability="sync")
+    ```
+    | `snap` field | Meaning |
+    |---|---|
+    | `snap.values` | the saved state (empty for a new thread) |
+    | `snap.next` | the nodes that would run next: empty when finished |
+
+    ### `durability="sync"`
+
+    By default LangGraph writes checkpoints **in the background** while the next node already runs (`durability="async"`). If the process dies a moment later, the last checkpoint may never reach the disk, and the step that just finished runs **again**. `durability="sync"` writes each checkpoint before the next node starts: slower, but a crash never repeats a finished step.
+
+    ### Commands you'll use
+
+    On this VM, `lgpy` is Python with LangGraph (and its SQLite checkpointer):
+    ```bash
+    cd /lab/lg
+    lgpy tickets.py T-17
+    LG_CRASH_BEFORE=file lgpy tickets.py T-18      # this lab's way to kill a job as a step starts
+    lgpy tickets.py T-18                           # carries on: only "file" runs
+    curl -s 127.0.0.1:9100/calls | jq -r '.[] | "\(.path) \(.body.run // .body.to)"'   # what the services saw
+    ```
+
+    ### Common mistakes
+
+    - A new `thread_id` on every run (a timestamp, a UUID): every run starts from scratch.
+    - `graph.invoke(input, config)` on a thread that stopped half way: that starts it **over**. Pass `None` to carry on.
+    - Running a finished job again, and doing everything twice.
+    - Leaving `durability` at its default and losing the last step's checkpoint in a crash.
+
+    ### Check your work
+
+    Kill a job as `draft` starts, run it again, and look at the call log: `fetch` was called once, and `draft` and `publish` ran after the restart.
+  scenario: |
+    **`/lab/lg/report.py JOB_ID`** builds a weekly report as a LangGraph graph:
+    **`fetch`** ➜ **`draft`** (the slow, expensive model call) ➜ **`publish`** (sends it to
+    the team). When the process dies half way, running it again starts from scratch:
+    the numbers are fetched again, the model is paid twice, and sometimes the team gets
+    the report twice.
+
+    Make the job durable:
+
+    - save checkpoints with LangGraph's **SQLite checkpointer** in
+      **`/lab/lg/checkpoints.db`**, one thread per **job id**;
+    - running `report.py JOB_ID` again after a crash **carries on** from the last
+      finished step, so every step runs once per job;
+    - running it again for a job that already finished does **nothing** but print its
+      report;
+    - keep the nodes, the output and `LG_CRASH_BEFORE` (the check kills jobs with it).
+
+    Run it with `lgpy report.py JOB_ID` in `/lab/lg`; `shop.py` talks to the services.
+  hints:
+    - "`with SqliteSaver.from_conn_string(\"/lab/lg/checkpoints.db\") as saver:` and `builder.compile(checkpointer=saver)`, with `config = {\"configurable\": {\"thread_id\": job}}`."
+    - "`graph.get_state(config)`: `.next` non-empty means stopped half way (`invoke(None, config)`), `.values` non-empty and no `.next` means finished."
+    - "If a step still runs twice after a crash, look at `durability`."
+  solution: |
+    ```python
+    from langgraph.checkpoint.sqlite import SqliteSaver
+
+    DB = "/lab/lg/checkpoints.db"
+
+    def main(job: str) -> None:
+        with SqliteSaver.from_conn_string(DB) as saver:
+            graph = builder.compile(checkpointer=saver)
+            config = {"configurable": {"thread_id": job}}
+            snap = graph.get_state(config)
+            if snap.next:                      # a run of this job stopped half way: carry on
+                result = graph.invoke(None, config, durability="sync")
+            elif snap.values:                  # finished before: nothing to do
+                result = snap.values
+            else:
+                result = graph.invoke({"job": job}, config, durability="sync")
+        print(result["draft"])
+    ```
+  setup: |
+    lg_start
+    lab_file /lab/lg/report.py <<'PY'
+    """The weekly-report job: fetch -> draft -> publish, as a LangGraph graph.
+
+        lgpy report.py JOB_ID
+
+    Prints the published report.
+    """
+    import os
+    import sys
+    from typing import TypedDict
+
+    from langgraph.graph import END, START, StateGraph
+
+    import shop
+
+    class State(TypedDict, total=False):
+        job: str
+        numbers: dict
+        draft: str
+        published: bool
+
+
+    def crash_point(node):
+        """The check sets LG_CRASH_BEFORE=<node> to kill the job as that step starts."""
+        if os.environ.get("LG_CRASH_BEFORE") == node:
+            print(f"*** crash before {node}", flush=True)
+            os._exit(17)
+
+
+    def fetch(state: State) -> State:
+        crash_point("fetch")
+        shop.post("/step/fetch", {"run": state["job"]})
+        return {"numbers": {"orders": 40 + len(state["job"])}}
+
+
+    def draft(state: State) -> State:
+        crash_point("draft")
+        shop.post("/step/draft", {"run": state["job"]})        # the slow, expensive model call
+        return {"draft": f"report {state['job']}: {state['numbers']['orders']} orders"}
+
+
+    def publish(state: State) -> State:
+        crash_point("publish")
+        shop.post("/notify", {"to": "team", "text": state["draft"]})
+        return {"published": True}
+
+
+    builder = StateGraph(State)
+    builder.add_node("fetch", fetch)
+    builder.add_node("draft", draft)
+    builder.add_node("publish", publish)
+    builder.add_edge(START, "fetch")
+    builder.add_edge("fetch", "draft")
+    builder.add_edge("draft", "publish")
+    builder.add_edge("publish", END)
+
+
+    def main(job: str) -> None:
+        graph = builder.compile()
+        result = graph.invoke({"job": job})
+        print(result["draft"])
+
+
+    if __name__ == "__main__":
+        main(sys.argv[1])
+    PY
+  check: |
+    tw_svc
+    rm -f /lab/lg/checkpoints.db
+    a=job-a$RANDOM; b=job-b$RANDOM; c=job-c$RANDOM
+    n() { tw_count "select(.path == \"$1\" and (.body.run == \"$2\" or ((.body.text // \"\") | startswith(\"report $2:\"))))"; }
+    lg_run LG_CRASH_BEFORE=draft -- report.py $a; rc=$?
+    check "a job killed as draft starts dies (exit 17)" '[ $rc = 17 ]'
+    lg_run -- report.py $a; rc=$?
+    check "running it again finishes the job" '[ $rc = 0 ] && grep -q "^report $a: " <<<"$LG_OUT"'
+    check_eq "... fetching once, drafting once, publishing once" "$(n /step/fetch $a) $(n /step/draft $a) $(n /notify $a)" "1 1 1"
+    check "the checkpoints are in /lab/lg/checkpoints.db" '[ -s /lab/lg/checkpoints.db ]'
+    lg_run LG_CRASH_BEFORE=publish -- report.py $b
+    lg_run -- report.py $b; rc=$?
+    check_eq "a job killed as publish starts: after the restart, each step ran once" "$rc $(n /step/fetch $b) $(n /step/draft $b) $(n /notify $b)" "0 1 1 1"
+    lg_run -- report.py $b; rc=$?
+    check "running a finished job again prints its report and does nothing else" '[ $rc = 0 ] && grep -q "^report $b: " <<<"$LG_OUT" && [ "$(n /step/fetch $b) $(n /step/draft $b) $(n /notify $b)" = "1 1 1" ]'
+    lg_run -- report.py $c; rc=$?
+    check_eq "a new job runs from the start, as its own thread" "$rc $(n /step/fetch $c) $(n /step/draft $c) $(n /notify $c)" "0 1 1 1"
+  solve: |
+    cat >/lab/lg/report.py <<'PY'
+    """The weekly-report job: fetch -> draft -> publish, as a LangGraph graph.
+
+        lgpy report.py JOB_ID
+
+    Prints the published report. Safe to run again with the same JOB_ID: it carries on from
+    the last finished step, and a job that already finished isn't done again.
+    """
+    import os
+    import sys
+    from typing import TypedDict
+
+    from langgraph.checkpoint.sqlite import SqliteSaver
+    from langgraph.graph import END, START, StateGraph
+
+    import shop
+
+    DB = "/lab/lg/checkpoints.db"
+
+
+    class State(TypedDict, total=False):
+        job: str
+        numbers: dict
+        draft: str
+        published: bool
+
+
+    def crash_point(node):
+        """The check sets LG_CRASH_BEFORE=<node> to kill the job as that step starts."""
+        if os.environ.get("LG_CRASH_BEFORE") == node:
+            print(f"*** crash before {node}", flush=True)
+            os._exit(17)
+
+
+    def fetch(state: State) -> State:
+        crash_point("fetch")
+        shop.post("/step/fetch", {"run": state["job"]})
+        return {"numbers": {"orders": 40 + len(state["job"])}}
+
+
+    def draft(state: State) -> State:
+        crash_point("draft")
+        shop.post("/step/draft", {"run": state["job"]})        # the slow, expensive model call
+        return {"draft": f"report {state['job']}: {state['numbers']['orders']} orders"}
+
+
+    def publish(state: State) -> State:
+        crash_point("publish")
+        shop.post("/notify", {"to": "team", "text": state["draft"]})
+        return {"published": True}
+
+
+    builder = StateGraph(State)
+    builder.add_node("fetch", fetch)
+    builder.add_node("draft", draft)
+    builder.add_node("publish", publish)
+    builder.add_edge(START, "fetch")
+    builder.add_edge("fetch", "draft")
+    builder.add_edge("draft", "publish")
+    builder.add_edge("publish", END)
+
+
+    def main(job: str) -> None:
+        with SqliteSaver.from_conn_string(DB) as saver:
+            graph = builder.compile(checkpointer=saver)
+            config = {"configurable": {"thread_id": job}}
+            snap = graph.get_state(config)
+            if snap.next:                      # a run of this job stopped half way: carry on
+                result = graph.invoke(None, config, durability="sync")
+            elif snap.values:                  # finished before: nothing to do
+                result = snap.values
+            else:
+                result = graph.invoke({"job": job}, config, durability="sync")
+        print(result["draft"])
+
+
+    if __name__ == "__main__":
+        main(sys.argv[1])
+    PY
+
+# ===== Intermediate =====
+
+- id: prog-161
+  title: Stop for a human, carry on the next day
+  difficulty: 3
+  kind: build
+  tags: [langgraph, interrupt, human-in-the-loop, checkpoints, python]
+  tutorial: |
+    **What you're learning.** How a LangGraph graph **pauses for a person** with `interrupt()`, keeps waiting in its checkpoint after the process exits, and carries on with `Command(resume=...)` in a later process.
+
+    ### interrupt()
+
+    Inside a node, `interrupt(payload)` stops the run and saves it; the process can exit. The payload is what the person needs to decide (shown in `get_state(...).interrupts`). Later, possibly in another process on another day, invoking the same thread with `Command(resume=value)` carries on: **the node runs again from its start**, and this time `interrupt()` **returns** `value`.
+
+    ```python
+    from langgraph.types import Command, interrupt
+
+    def approve_deploy(state):
+        if state["env"] != "prod":
+            return {"ok": True}
+        answer = interrupt({"service": state["service"], "env": "prod"})   # stops here the first time
+        return {"ok": answer == "yes"}                                     # the resumed run gets here
+    ```
+
+    ```python
+    config = {"configurable": {"thread_id": "deploy-81"}}
+    graph.invoke({"service": "api", "env": "prod"}, config, durability="sync")   # stops at the interrupt
+    snap = graph.get_state(config)
+    snap.interrupts          # (Interrupt(value={'service': 'api', 'env': 'prod'}, ...),)
+    # ... the process exits; tomorrow:
+    graph.invoke(Command(resume="yes"), config, durability="sync")           # carries on
+    ```
+    It only works with a **checkpointer** and the same **thread id**; that's where the waiting run lives.
+
+    ### Routing on the answer
+
+    ```python
+    def route(state) -> str:
+        return "deploy" if state["ok"] else "skip"
+
+    builder.add_conditional_edges("approve_deploy", route, ["deploy", "skip"])
+    ```
+
+    ### Common mistakes
+
+    - Doing something with an effect **before** `interrupt()` in the same node: it runs again on resume (prog-162 is about that).
+    - Resuming with `invoke(input, config)` instead of `Command(resume=...)`: that starts the thread over.
+    - Resuming a thread that isn't waiting: check `snap.interrupts` first.
+    - An in-memory checkpointer (`InMemorySaver`): the waiting run is gone when the process exits.
+
+    ### Check your work
+
+    Start a big refund, exit, run `status` (waiting), `decide ... approve`, and see exactly one `/refund` in the call log.
+  scenario: |
+    **`/lab/lg/refund.py`** pays refunds with a LangGraph graph (`review` ➜ `pay` or
+    `reject`). Today every refund is paid at once. Finance wants a person to decide on
+    refunds **over 50**, and the decision may come hours later, from another process.
+
+    Make it work like this (in `/lab/lg`, with `lgpy`):
+
+    - `refund.py start ID AMOUNT`: up to 50 it's paid at once and prints **`refunded`**;
+      over 50 it stops and prints **`waiting for approval`**;
+    - `refund.py decide ID approve|reject`: carries on a waiting refund; prints
+      **`refunded`** or **`rejected`**; for a refund that isn't waiting it changes nothing;
+    - `refund.py status ID`: **`waiting for approval`**, **`refunded`**, **`rejected`**, or
+      **`unknown`** for an id it has never seen;
+    - starting an id that already exists changes nothing.
+
+    Keep the state in **`/lab/lg/refunds.db`** (SQLite checkpointer, one thread per refund
+    id). A refund is paid at most once.
+  hints:
+    - "In `review`: `decision = interrupt({\"id\": state[\"id\"], \"amount\": state[\"amount\"]})` when the amount is over `LIMIT`."
+    - "`graph.get_state(config).interrupts` is non-empty while a refund waits; resume with `graph.invoke(Command(resume=arg), config, durability=\"sync\")`."
+    - "`status`: waiting if `snap.interrupts`, else `snap.values.get(\"status\", \"unknown\")`."
+  solution: |
+    ```python
+    from langgraph.types import Command, interrupt
+
+    def review(state: State) -> State:
+        if state["amount"] <= LIMIT:
+            return {"decision": "approve"}
+        decision = interrupt({"id": state["id"], "amount": state["amount"]})
+        return {"decision": decision}
+
+    def status(graph, config) -> str:
+        snap = graph.get_state(config)
+        if snap.interrupts:
+            return "waiting for approval"
+        return snap.values.get("status", "unknown")
+
+    def main(cmd: str, rid: str, arg: str = "") -> None:
+        with SqliteSaver.from_conn_string(DB) as saver:
+            graph = builder.compile(checkpointer=saver)
+            config = {"configurable": {"thread_id": rid}}
+            if cmd == "start" and not graph.get_state(config).values:
+                graph.invoke({"id": rid, "amount": int(arg)}, config, durability="sync")
+            elif cmd == "decide" and graph.get_state(config).interrupts:
+                graph.invoke(Command(resume=arg), config, durability="sync")
+            print(status(graph, config))
+    ```
+  setup: |
+    lg_start
+    lab_file /lab/lg/refund.py <<'PY'
+    """Refunds, with a human in the loop for big ones.
+
+        lgpy refund.py start  ID AMOUNT     start a refund (prints its status)
+        lgpy refund.py decide ID approve|reject
+        lgpy refund.py status ID            waiting for approval | refunded | rejected | unknown
+    """
+    import sys
+    from typing import TypedDict
+
+    from langgraph.checkpoint.sqlite import SqliteSaver
+    from langgraph.graph import END, START, StateGraph
+
+    import shop
+
+    DB = "/lab/lg/refunds.db"
+    LIMIT = 50
+
+
+    class State(TypedDict, total=False):
+        id: str
+        amount: int
+        decision: str
+        status: str
+
+
+    def review(state: State) -> State:
+        # TODO: refunds over LIMIT must wait for a person's decision (see the scenario)
+        return {"decision": "approve"}
+
+
+    def route(state: State) -> str:
+        return "pay" if state["decision"] == "approve" else "reject"
+
+
+    def pay(state: State) -> State:
+        shop.post("/refund", {"order": state["id"], "amount": state["amount"]}, key=f"refund-{state['id']}")
+        return {"status": "refunded"}
+
+
+    def reject(state: State) -> State:
+        return {"status": "rejected"}
+
+
+    builder = StateGraph(State)
+    builder.add_node("review", review)
+    builder.add_node("pay", pay)
+    builder.add_node("reject", reject)
+    builder.add_edge(START, "review")
+    builder.add_conditional_edges("review", route, ["pay", "reject"])
+    builder.add_edge("pay", END)
+    builder.add_edge("reject", END)
+
+
+    def main(cmd: str, rid: str, arg: str = "") -> None:
+        graph = builder.compile()
+        if cmd == "start":
+            result = graph.invoke({"id": rid, "amount": int(arg)})
+            print(result["status"])
+        else:
+            # TODO: "decide" and "status" (a refund must be found again by a later run)
+            print("unknown")
+
+
+    if __name__ == "__main__":
+        main(*sys.argv[1:])
+    PY
+  check: |
+    tw_svc
+    rm -f /lab/lg/refunds.db
+    s=r-s$RANDOM; b=r-b$RANDOM; j=r-j$RANDOM
+    pays() { tw_count "select(.path == \"/refund\" and .body.order == \"$1\" and .effect)"; }
+    out() { lg_run -- refund.py "$@"; tail -1 <<<"$LG_OUT"; }
+    check_eq "a refund of 30 is paid at once" "$(out start $s 30) $(pays $s)" "refunded 1"
+    check_eq "a refund of 240 waits for a person" "$(out start $b 240) $(pays $b)" "waiting for approval 0"
+    check_eq "... and still waits in a later run" "$(out status $b)" "waiting for approval"
+    check_eq "starting it again changes nothing" "$(out start $b 240) $(pays $b)" "waiting for approval 0"
+    check_eq "approve pays it" "$(out decide $b approve) $(pays $b)" "refunded 1"
+    check_eq "deciding again changes nothing" "$(out decide $b approve) $(pays $b)" "refunded 1"
+    check_eq "status says refunded" "$(out status $b)" refunded
+    out start $j 75 >/dev/null
+    check_eq "reject refuses a waiting refund, without paying" "$(out decide $j reject) $(pays $j)" "rejected 0"
+    check_eq "status of an unknown id" "$(out status r-none$RANDOM)" unknown
+    check "the state is kept in /lab/lg/refunds.db" '[ -s /lab/lg/refunds.db ]'
+  solve: |
+    cat >/lab/lg/refund.py <<'PY'
+    """Refunds, with a human in the loop for big ones.
+
+        lgpy refund.py start  ID AMOUNT     start a refund (prints its status)
+        lgpy refund.py decide ID approve|reject
+        lgpy refund.py status ID            waiting for approval | refunded | rejected | unknown
+    """
+    import os
+    import sys
+    from typing import TypedDict
+
+    from langgraph.checkpoint.sqlite import SqliteSaver
+    from langgraph.graph import END, START, StateGraph
+    from langgraph.types import Command, interrupt
+
+    import shop
+
+    DB = "/lab/lg/refunds.db"
+    LIMIT = 50
+
+
+    class State(TypedDict, total=False):
+        id: str
+        amount: int
+        decision: str
+        status: str
+
+
+    def review(state: State) -> State:
+        if state["amount"] <= LIMIT:
+            return {"decision": "approve"}
+        decision = interrupt({"id": state["id"], "amount": state["amount"]})
+        return {"decision": decision}
+
+
+    def route(state: State) -> str:
+        return "pay" if state["decision"] == "approve" else "reject"
+
+
+    def pay(state: State) -> State:
+        shop.post("/refund", {"order": state["id"], "amount": state["amount"]}, key=f"refund-{state['id']}")
+        return {"status": "refunded"}
+
+
+    def reject(state: State) -> State:
+        return {"status": "rejected"}
+
+
+    builder = StateGraph(State)
+    builder.add_node("review", review)
+    builder.add_node("pay", pay)
+    builder.add_node("reject", reject)
+    builder.add_edge(START, "review")
+    builder.add_conditional_edges("review", route, ["pay", "reject"])
+    builder.add_edge("pay", END)
+    builder.add_edge("reject", END)
+
+
+    def status(graph, config) -> str:
+        snap = graph.get_state(config)
+        if snap.interrupts:
+            return "waiting for approval"
+        return snap.values.get("status", "unknown")
+
+
+    def main(cmd: str, rid: str, arg: str = "") -> None:
+        with SqliteSaver.from_conn_string(DB) as saver:
+            graph = builder.compile(checkpointer=saver)
+            config = {"configurable": {"thread_id": rid}}
+            if cmd == "start" and not graph.get_state(config).values:
+                graph.invoke({"id": rid, "amount": int(arg)}, config, durability="sync")
+            elif cmd == "decide" and graph.get_state(config).interrupts:
+                graph.invoke(Command(resume=arg), config, durability="sync")
+            print(status(graph, config))
+
+
+    if __name__ == "__main__":
+        main(*sys.argv[1:])
+    PY
+
+# ===== Advanced =====
+
+- id: prog-162
+  title: The node that charged twice
+  difficulty: 4
+  kind: fix
+  tags: [langgraph, idempotency, interrupt, side-effects, python]
+  tutorial: |
+    **What you're learning.** Why LangGraph can run the code of a node **more than once**, and how to make a node with side effects safe anyway.
+
+    ### A node is all or nothing
+
+    LangGraph checkpoints **between** nodes, never inside one. So a node runs again **from its first line** when:
+
+    1. the process died **while** the node ran (after its HTTP call, before it returned);
+    2. the node called `interrupt()` and is now resumed: the code **before** the `interrupt()` runs again.
+
+    ```python
+    def book(state):
+        seat = airline.post("/hold", {...})["seat"]        # runs again on resume: a second seat held!
+        if interrupt({"seat": seat}) != "yes":
+            ...
+    ```
+
+    ### Two fixes, often both
+
+    **Idempotency keys.** Give each call with an effect a key the service remembers. The service does the work for the first request with that key and answers repeats with the first answer, doing nothing. The key must be **the same on every re-run**, so build it from the thread's own data, never from `uuid4()` or the time:
+    ```python
+    seat = airline.post("/hold", {...}, key=f"hold-{state['trip']}")["seat"]
+    ```
+
+    **Small nodes.** Put each effect in its own node, and anything that may stop or fail after it in the next node. A crash *inside* the effect's node can still repeat the call, so this helps but doesn't replace the key.
+
+    | Re-run because of | Small nodes help | A stable key helps |
+    |---|---|---|
+    | `interrupt()` after the effect, same node | yes | yes |
+    | crash after the call, before the node returns | no | yes |
+
+    ### Commands you'll use
+
+    ```bash
+    curl -s 127.0.0.1:9100/calls | jq -c '.[] | select(.path == "/charge") | {order: .body.order, key, effect}'
+    ```
+    `effect: false` with `"replay": true` means the service recognised the key and did nothing.
+
+    ### Common mistakes
+
+    - `key=str(uuid.uuid4())`: a new key on every run, so it never matches.
+    - Keying on the amount or the time: two orders collide, or a re-run doesn't match.
+    - Fixing only the `interrupt()` case and forgetting crashes.
+
+    ### Check your work
+
+    Start a big order, confirm it, and count `/charge` calls with `effect: true` for it: exactly one. Do the same with a crash after the charge.
+  scenario: |
+    **`/lab/lg/checkout.py`** runs checkout as a LangGraph graph: node `checkout`
+    charges the card and, for orders **over 200**, waits for a person to confirm
+    (`interrupt()`); a cancelled order is refunded; node `ship` books the courier.
+    Checkpoints are in `/lab/lg/checkout.db`.
+
+    Customers with big orders are being **charged twice**, and so are some small ones,
+    always after a crash.
+
+    Fix it so that every order is **charged at most once** and refunded at most once,
+    whether it was confirmed, cancelled, or the process died right after the charge
+    (`LG_CRASH_AFTER=charge`). Keep the commands (`start`, `confirm`, `status`), their
+    output, and the crash point. The shop's `/charge` and `/refund` honour an
+    **`Idempotency-Key`** header (`shop.post(..., key=...)`).
+  hints:
+    - "Which lines of `checkout` run again when the graph is resumed after `interrupt()`? After a crash?"
+    - "`shop.post(\"/charge\", {...}, key=...)`: what must the key be built from so that a re-run sends the same one?"
+    - "`key=f\"charge-{state['id']}\"` and `key=f\"refund-{state['id']}\"`."
+  solution: |
+    ```python
+    def checkout(state: State) -> State:
+        # LangGraph runs a node again FROM ITS START when it resumes it (after a crash, or after
+        # interrupt()), so every call with an effect carries a key that stays the same across runs
+        charge = shop.post("/charge", {"order": state["id"], "amount": state["amount"]},
+                           key=f"charge-{state['id']}")["charge"]
+        crash_point("charge")
+        if state["amount"] > CONFIRM_OVER:
+            answer = interrupt({"id": state["id"], "amount": state["amount"], "charge": charge})
+            if answer != "yes":
+                shop.post("/refund", {"order": state["id"]}, key=f"refund-{state['id']}")
+                return {"charge": charge, "status": "cancelled"}
+        return {"charge": charge, "status": "charged"}
+    ```
+    Moving the charge into a node of its own fixes the `interrupt()` case but not a crash
+    right after the charge: only a stable key covers both.
+  setup: |
+    lg_start
+    lab_file /lab/lg/checkout.py <<'PY'
+    """Checkout, as a LangGraph graph: charge the card, have big orders confirmed, ship.
+
+        lgpy checkout.py start   ID AMOUNT     start (or carry on with) an order; prints its status
+        lgpy checkout.py confirm ID yes|no     a person confirms or cancels a big order
+        lgpy checkout.py status  ID            waiting for confirmation | shipped | cancelled | unknown
+    """
+    import os
+    import sys
+    from typing import TypedDict
+
+    from langgraph.checkpoint.sqlite import SqliteSaver
+    from langgraph.graph import END, START, StateGraph
+    from langgraph.types import Command, interrupt
+
+    import shop
+
+    DB = "/lab/lg/checkout.db"
+    CONFIRM_OVER = 200
+
+
+    class State(TypedDict, total=False):
+        id: str
+        amount: int
+        charge: str
+        status: str
+
+
+    def crash_point(where):
+        """The check sets LG_CRASH_AFTER=<where> to kill the process at that point."""
+        if os.environ.get("LG_CRASH_AFTER") == where:
+            print(f"*** crash after {where}", flush=True)
+            os._exit(17)
+
+
+    def checkout(state: State) -> State:
+        charge = shop.post("/charge", {"order": state["id"], "amount": state["amount"]})["charge"]
+        crash_point("charge")
+        if state["amount"] > CONFIRM_OVER:
+            answer = interrupt({"id": state["id"], "amount": state["amount"], "charge": charge})
+            if answer != "yes":
+                shop.post("/refund", {"order": state["id"]})
+                return {"charge": charge, "status": "cancelled"}
+        return {"charge": charge, "status": "charged"}
+
+
+    def ship(state: State) -> State:
+        if state["status"] == "charged":
+            shop.post("/book/courier", {"order": state["id"]})
+            return {"status": "shipped"}
+        return {}
+
+
+    builder = StateGraph(State)
+    builder.add_node("checkout", checkout)
+    builder.add_node("ship", ship)
+    builder.add_edge(START, "checkout")
+    builder.add_edge("checkout", "ship")
+    builder.add_edge("ship", END)
+
+
+    def status(graph, config) -> str:
+        snap = graph.get_state(config)
+        if snap.interrupts:
+            return "waiting for confirmation"
+        return snap.values.get("status", "unknown")
+
+
+    def main(cmd: str, oid: str, arg: str = "") -> None:
+        with SqliteSaver.from_conn_string(DB) as saver:
+            graph = builder.compile(checkpointer=saver)
+            config = {"configurable": {"thread_id": oid}}
+            snap = graph.get_state(config)
+            if cmd == "start":
+                if snap.next and not snap.interrupts:          # stopped half way: carry on
+                    graph.invoke(None, config, durability="sync")
+                elif not snap.values:
+                    graph.invoke({"id": oid, "amount": int(arg)}, config, durability="sync")
+            elif cmd == "confirm" and snap.interrupts:
+                graph.invoke(Command(resume=arg), config, durability="sync")
+            print(status(graph, config))
+
+
+    if __name__ == "__main__":
+        main(*sys.argv[1:])
+    PY
+  check: |
+    tw_svc
+    rm -f /lab/lg/checkout.db
+    big=o-b$RANDOM; can=o-c$RANDOM; small=o-s$RANDOM; crash=o-x$RANDOM
+    out() { lg_run "$@"; tail -1 <<<"$LG_OUT"; }
+    eff() { tw_count "select(.path == \"$1\" and .body.order == \"$2\" and .effect)"; }
+    check_eq "a big order waits for confirmation" "$(out -- checkout.py start $big 450)" "waiting for confirmation"
+    check_eq "confirmed, it ships" "$(out -- checkout.py confirm $big yes)" shipped
+    check_eq "... charged once, shipped once" "$(eff /charge $big) $(eff /book/courier $big)" "1 1"
+    out -- checkout.py start $can 300 >/dev/null
+    check_eq "a cancelled big order is cancelled" "$(out -- checkout.py confirm $can no)" cancelled
+    check_eq "... charged once, refunded once, not shipped" "$(eff /charge $can) $(eff /refund $can) $(eff /book/courier $can)" "1 1 0"
+    lg_run LG_CRASH_AFTER=charge -- checkout.py start $crash 80; rc=$?
+    check "a small order killed right after the charge dies (exit 17)" '[ $rc = 17 ]'
+    check_eq "started again, it ships" "$(out -- checkout.py start $crash 80)" shipped
+    check_eq "... charged once" "$(eff /charge $crash)" 1
+    check_eq "a small order with no trouble ships, charged once" "$(out -- checkout.py start $small 40) $(eff /charge $small)" "shipped 1"
+  solve: |
+    cat >/lab/lg/checkout.py <<'PY'
+    """Checkout, as a LangGraph graph: charge the card, have big orders confirmed, ship.
+
+        lgpy checkout.py start   ID AMOUNT     start (or carry on with) an order; prints its status
+        lgpy checkout.py confirm ID yes|no     a person confirms or cancels a big order
+        lgpy checkout.py status  ID            waiting for confirmation | shipped | cancelled | unknown
+    """
+    import os
+    import sys
+    from typing import TypedDict
+
+    from langgraph.checkpoint.sqlite import SqliteSaver
+    from langgraph.graph import END, START, StateGraph
+    from langgraph.types import Command, interrupt
+
+    import shop
+
+    DB = "/lab/lg/checkout.db"
+    CONFIRM_OVER = 200
+
+
+    class State(TypedDict, total=False):
+        id: str
+        amount: int
+        charge: str
+        status: str
+
+
+    def crash_point(where):
+        """The check sets LG_CRASH_AFTER=<where> to kill the process at that point."""
+        if os.environ.get("LG_CRASH_AFTER") == where:
+            print(f"*** crash after {where}", flush=True)
+            os._exit(17)
+
+
+    def checkout(state: State) -> State:
+        # LangGraph runs a node again FROM ITS START when it resumes it (after a crash, or after
+        # interrupt()), so every call with an effect carries a key that stays the same across runs
+        charge = shop.post("/charge", {"order": state["id"], "amount": state["amount"]},
+                           key=f"charge-{state['id']}")["charge"]
+        crash_point("charge")
+        if state["amount"] > CONFIRM_OVER:
+            answer = interrupt({"id": state["id"], "amount": state["amount"], "charge": charge})
+            if answer != "yes":
+                shop.post("/refund", {"order": state["id"]}, key=f"refund-{state['id']}")
+                return {"charge": charge, "status": "cancelled"}
+        return {"charge": charge, "status": "charged"}
+
+
+    def ship(state: State) -> State:
+        if state["status"] == "charged":
+            shop.post("/book/courier", {"order": state["id"]})
+            return {"status": "shipped"}
+        return {}
+
+
+    builder = StateGraph(State)
+    builder.add_node("checkout", checkout)
+    builder.add_node("ship", ship)
+    builder.add_edge(START, "checkout")
+    builder.add_edge("checkout", "ship")
+    builder.add_edge("ship", END)
+
+
+    def status(graph, config) -> str:
+        snap = graph.get_state(config)
+        if snap.interrupts:
+            return "waiting for confirmation"
+        return snap.values.get("status", "unknown")
+
+
+    def main(cmd: str, oid: str, arg: str = "") -> None:
+        with SqliteSaver.from_conn_string(DB) as saver:
+            graph = builder.compile(checkpointer=saver)
+            config = {"configurable": {"thread_id": oid}}
+            snap = graph.get_state(config)
+            if cmd == "start":
+                if snap.next and not snap.interrupts:          # stopped half way: carry on
+                    graph.invoke(None, config, durability="sync")
+                elif not snap.values:
+                    graph.invoke({"id": oid, "amount": int(arg)}, config, durability="sync")
+            elif cmd == "confirm" and snap.interrupts:
+                graph.invoke(Command(resume=arg), config, durability="sync")
+            print(status(graph, config))
+
+
+    if __name__ == "__main__":
+        main(*sys.argv[1:])
+    PY
