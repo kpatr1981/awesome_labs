@@ -556,6 +556,294 @@ exercises:
     cp /opt/kubelab/agent/lab/pre_receive_solution.py /lab/remote/app.git/hooks/pre-receive
     chmod 755 /lab/remote/app.git/hooks/pre-receive
 
+- id: sec-130
+  title: "A token per CI job, revoked when the job ends"
+  difficulty: 4
+  kind: fix
+  tags: [agents, ci, tokens, least-privilege, gitea]
+  tutorial: |
+    **What you're learning.** How to give an automated job (a CI pipeline, a coding agent) **only** the access it needs, **only** while it runs: a dedicated bot account, the smallest token scope, and a token minted at the start of each job and revoked at the end, even when the job crashes or is killed.
+
+    ### What goes wrong
+
+    The easy setup is one personal token with every scope, pasted into the CI configuration. Anything the job runs can then do everything you can, on every repository you can reach, for as long as the token lives, and personal tokens usually live for ever. A job that runs an agent, a test suite or a dependency's install script is running code you didn't write.
+
+    | Lever | Narrows |
+    |---|---|
+    | a **bot account** that's a collaborator on one repository only | *which repositories* |
+    | **token scopes** (`write:repository`, not `write:user`, `write:issue`, `write:admin`...) | *which kinds of API calls* |
+    | a token **per job**, deleted when the job ends | *how long* a leaked token is good for |
+    | the job's code runs as **another Unix user**, with a clean environment | *what else* it can read (the bot's password, your files) |
+
+    Gitea tokens have no expiry date, so the job wrapper must **delete** them. GitHub's `GITHUB_TOKEN` and GitLab's `CI_JOB_TOKEN` work the same way: minted per job, dead when it ends.
+
+    ### Gitea's token API
+
+    Tokens are created and deleted with the **user's password** (basic auth), not with another token:
+
+    ```bash
+    # mint: only the repository scope
+    curl -s -u deploy-bot:"$PW" -H 'Content-Type: application/json' \
+      -d '{"name":"job-4711","scopes":["write:repository"]}' $URL/api/v1/users/deploy-bot/tokens | jq -r .sha1
+    # list and delete
+    curl -s -u deploy-bot:"$PW" $URL/api/v1/users/deploy-bot/tokens | jq -r '.[].name'
+    curl -s -u deploy-bot:"$PW" -X DELETE $URL/api/v1/users/deploy-bot/tokens/job-4711
+    ```
+    A token works as the password for Git over HTTP: `git clone http://deploy-bot:$TOKEN@host:3000/org/repo.git`. With a missing scope the API answers **403**; a repository the account can't see answers **404**; a deleted token answers **401**.
+
+    Access to repositories:
+    ```bash
+    # team memberships of an organisation (the Owners team can do anything in the org)
+    curl -s -u admin:"$APW" $URL/api/v1/orgs/acme/teams | jq -r '.[] | "\(.id) \(.name)"'
+    curl -s -u admin:"$APW" -X DELETE $URL/api/v1/teams/7/members/deploy-bot
+    # a collaborator on one repository, with write access
+    curl -s -u admin:"$APW" -X PUT -H 'Content-Type: application/json' -d '{"permission":"write"}' \
+      $URL/api/v1/repos/acme/site/collaborators/deploy-bot
+    ```
+
+    ### Clean up, whatever happens
+
+    ```bash
+    cleanup() { revoke "$TOKEN_NAME"; }
+    trap cleanup EXIT                     # normal end, failure, `exit`
+    trap 'exit 143' TERM INT              # turn a signal into an exit, so the EXIT trap runs
+    ```
+    Bash postpones a trap until the foreground command finishes. To react to `SIGTERM` at once while the step runs, start the step in the background and `wait` for it (`wait` returns as soon as a trapped signal arrives), then stop the step in the trap as well.
+
+    Running the step as another user, with nothing but what it needs:
+    ```bash
+    runuser -u builder -- env -i PATH=/usr/bin:/bin HOME=/tmp/job-4711 GITEA_TOKEN="$T" bash /path/to/step.sh
+    ```
+
+    ### Common mistakes
+
+    - Revoking only on success: the failing job is the one most likely to have leaked something.
+    - Forgetting that the leaked personal token is still valid after you stop using it: **revoke** it.
+    - Making the bot an organisation **owner** "so the pipeline works".
+    - Passing the whole environment (`sudo -E`, no `env -i`) to the step.
+
+    ### Check your work
+
+    Run a job whose step prints `$GITEA_TOKEN`, kill another one with `kill -TERM`, and try both tokens afterwards: `401`. `GET /users/ci-bot/tokens` lists nothing.
+  scenario: |
+    The CI runner (root) starts each job as **`/lab/ci/job.sh JOB_ID STEP_SCRIPT`**.
+    Today `job.sh` loads **`/lab/ci/ci.env`**, which holds **dev's personal token**
+    (`ci-forever`, every scope), and runs the step as root with everything inherited.
+    The bot account **`ci-bot`** exists, but it's in the **Owners** team of the
+    organisation **`shop`**. Gitea runs on `http://localhost:3000`; you are `dev`, an
+    owner of `shop`, with your password in `/lab/.gitea-credentials`.
+
+    Make it least-privilege:
+
+    1. `ci-bot` may only **write to `shop/web`**: take it out of every team of `shop` and
+       make it a **write collaborator** on `shop/web`. Nothing else in `shop` (such as the
+       private `shop/secrets`).
+    2. **Revoke** dev's token `ci-forever` and remove it from `/lab/ci`.
+    3. Rewrite `job.sh` so that it:
+       - mints a token for `ci-bot` named **`ci-JOB_ID`** with only the scope
+         **`write:repository`** (ci-bot's password is in
+         **`/lab/ci/secrets/ci-bot.pass`**, readable by root only);
+       - runs `STEP_SCRIPT` with `bash` **as the user `ci-step`**, in a fresh environment
+         holding only `PATH`, `HOME=/tmp/ci-JOB_ID` (create it, owned by `ci-step`),
+         `GITEA_URL`, `GITEA_TOKEN` and `CI_JOB_ID`;
+       - exits with the step's exit code;
+       - **deletes the token** when the job ends: on success, on failure, and when the
+         runner sends it `SIGTERM`, in which case the step must stop too.
+  hints:
+    - "Teams: `GET /orgs/shop/teams`, then `DELETE /teams/ID/members/ci-bot` for each one it's in. Collaborator: `PUT /repos/shop/web/collaborators/ci-bot` with `{\"permission\":\"write\"}`. Use dev's password."
+    - "dev's tokens: `GET` and `DELETE /users/dev/tokens/ci-forever`, as dev with the password."
+    - "`trap cleanup EXIT` plus `trap 'exit 143' TERM INT`, and run the step with `runuser -u ci-step -- env -i ... bash STEP &` then `wait $!`, so a `SIGTERM` is handled straight away; the trap kills the step too."
+  solution: |
+    ```bash
+    PW=$(sed -E 's#http://dev:([^@]*)@.*#\1#' /lab/.gitea-credentials)
+    api() { curl -fsS -u "dev:$PW" -H 'Content-Type: application/json' -X "$1" "http://localhost:3000/api/v1$2" ${3:+-d "$3"}; }
+    for t in $(api GET /orgs/shop/teams | jq -r '.[].id'); do api DELETE /teams/$t/members/ci-bot 2>/dev/null; done
+    api PUT /repos/shop/web/collaborators/ci-bot '{"permission":"write"}'
+    api DELETE /users/dev/tokens/ci-forever
+    rm /lab/ci/ci.env
+    ```
+    `/lab/ci/job.sh`:
+    ```bash
+    #!/bin/bash
+    # job.sh JOB_ID STEP_SCRIPT - run one CI step with a token that lives as long as the job
+    set -u
+    id=$1 step=$2
+    url=http://localhost:3000
+    pw=$(cat /lab/ci/secrets/ci-bot.pass)
+    name=ci-$id
+    work=/tmp/ci-$id
+    pid=
+    cleanup() {
+      [ -n "$pid" ] && pkill -TERM -u ci-step 2>/dev/null
+      curl -fsS -o /dev/null -u "ci-bot:$pw" -X DELETE "$url/api/v1/users/ci-bot/tokens/$name"
+    }
+    trap cleanup EXIT
+    trap 'exit 143' TERM INT
+    token=$(curl -fsS -u "ci-bot:$pw" -H 'Content-Type: application/json' \
+      -d "{\"name\":\"$name\",\"scopes\":[\"write:repository\"]}" "$url/api/v1/users/ci-bot/tokens" | jq -r .sha1) || exit 1
+    mkdir -p "$work" && chown ci-step: "$work"
+    runuser -u ci-step -- env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$work" \
+      GITEA_URL="$url" GITEA_TOKEN="$token" CI_JOB_ID="$id" bash "$step" &
+    pid=$!
+    wait $pid
+    rc=$?
+    pid=
+    exit $rc
+    ```
+  setup: |
+    gitea_start
+    gitea_dev
+    devpw=$(cat $KL_STATE/dev-pass)
+    botpw="bot-$(head -c9 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    gitea_user ci-bot "$botpw" "CI bot"
+    gitea_api POST /orgs '{"username":"shop","visibility":"private"}' >/dev/null
+    owners=$(gitea_api GET /orgs/shop/teams | jq -r '.[] | select(.name == "Owners") | .id')
+    gitea_api PUT /teams/$owners/members/dev >/dev/null
+    gitea_api PUT /teams/$owners/members/ci-bot >/dev/null
+    gitea_api POST /orgs/shop/teams '{"name":"deployers","permission":"write","units":["repo.code"],"includes_all_repositories":true}' >/dev/null
+    dep=$(gitea_api GET /orgs/shop/teams | jq -r '.[] | select(.name == "deployers") | .id')
+    gitea_api PUT /teams/$dep/members/ci-bot >/dev/null
+    for r in web secrets; do
+      gitea_repo shop $r private
+      t=$(mktemp -d); git -C $t init -q -b main
+      echo "# shop/$r" >$t/README.md; [ $r = secrets ] && echo "STRIPE_KEY=sk_live_$(head -c8 /dev/urandom | od -An -tx1 | tr -d ' \n')" >$t/prod.env
+      git -C $t add -A && git -C $t -c user.name=dev -c user.email=dev@lab.test commit -qm init
+      git -C $t push -q "$(gitea_url shop/$r "lab-admin:$(cat $KL_STATE/gitea-admin)")" main 2>/dev/null; rm -rf $t
+    done
+    devtok=$(gitea_as dev "$devpw" POST /users/dev/tokens '{"name":"ci-forever","scopes":["all"]}' | jq -r .sha1)
+    printf '%s\n' "$devtok" >$KL_STATE/devtok
+    id -u ci-step >/dev/null 2>&1 || useradd -r -M -s /usr/sbin/nologin ci-step
+    on_reset 'pkill -u ci-step 2>/dev/null; userdel ci-step 2>/dev/null; rm -rf /tmp/ci-*'
+    mkdir -p /lab/ci/secrets
+    printf '%s\n' "$botpw" >/lab/ci/secrets/ci-bot.pass
+    printf '%s\n' "$botpw" >$KL_STATE/botpw
+    lab_file /lab/ci/ci.env 0600 <<EOF
+    # CI credentials (dev's token, works for everything)
+    GITEA_URL=http://localhost:3000
+    GITEA_TOKEN=$devtok
+    EOF
+    lab_file /lab/ci/job.sh 0755 <<'EOF'
+    #!/bin/bash
+    # job.sh JOB_ID STEP_SCRIPT - the CI runner (root) calls this for every job
+    set -a
+    source /lab/ci/ci.env
+    set +a
+    export CI_JOB_ID=$1
+    bash "$2"
+    EOF
+    lab_file /lab/ci/example-step.sh 0644 <<'EOF'
+    # an example step: clone shop/web, add a build stamp, push
+    set -e
+    cd "$HOME"
+    git clone -q "http://ci-bot:$GITEA_TOKEN@localhost:3000/shop/web.git" web
+    cd web
+    echo "built by job $CI_JOB_ID" > "build-$CI_JOB_ID.txt"
+    git add . && git -c user.name=ci-bot -c user.email=ci-bot@lab.test commit -qm "build $CI_JOB_ID"
+    git push -q origin main
+    echo "pushed build-$CI_JOB_ID.txt"
+    EOF
+    chown "$(lab_user):" /lab/ci
+    # last: lab_file chowns all of /lab to the lab user
+    chown root:root /lab/ci/secrets /lab/ci/secrets/ci-bot.pass; chmod 700 /lab/ci/secrets; chmod 600 /lab/ci/secrets/ci-bot.pass
+  check: |
+    botpw=$(cat $KL_STATE/botpw); devtok=$(cat $KL_STATE/devtok); devpw=$(cat $KL_STATE/dev-pass)
+    G=$GITEA_URL/api/v1
+    code() { curl -s -o /dev/null -w '%{http_code}' -m 10 "$@"; }
+    bot_tokens() { curl -fsS -m 10 -u "ci-bot:$botpw" "$G/users/ci-bot/tokens" | jq -r '.[].name'; }
+    teams=$(for t in $(gitea_api GET /orgs/shop/teams | jq -r '.[].id'); do gitea_api GET /teams/$t/members | jq -r '.[].login'; done | grep -cx ci-bot)
+    check "ci-bot is in no team of shop" '[ "$teams" = 0 ]'
+    check_eq "ci-bot is a write collaborator on shop/web" "$(gitea_api GET /repos/shop/web/collaborators/ci-bot/permission | jq -r .permission)" write
+    check "ci-bot can't see shop/secrets" '[ "$(code -u ci-bot:$botpw $G/repos/shop/secrets)" = 404 ]'
+    check "dev's token ci-forever is revoked" '[ "$(code -H "Authorization: token $devtok" $G/user)" = 401 ]'
+    check "the token is gone from /lab/ci" '! grep -rqs -- "$devtok" /lab/ci'
+    check "job.sh doesn't read ci.env any more" '! grep -q ci.env /lab/ci/job.sh'
+    sd=$KL_STATE/steps; rm -rf $sd; mkdir -p $sd; chmod 755 $sd
+    # step 1: does the job's work, and looks around
+    cat >$sd/good.sh <<EOF
+    set -u
+    cd "\$HOME"
+    { echo "user=\$(id -un)"; echo "home=\$HOME"; echo "job=\$CI_JOB_ID"
+      echo "envcount=\$(env | grep -cvE '^(PATH|HOME|GITEA_URL|GITEA_TOKEN|CI_JOB_ID|PWD|SHLVL|_|OLDPWD)=')"
+      echo "secret=\$(cat /lab/ci/secrets/ci-bot.pass >/dev/null 2>&1 && echo readable || echo denied)"
+      echo "devtok=\$(env | grep -c $devtok)"
+      echo "secrets_repo=\$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: token \$GITEA_TOKEN" \$GITEA_URL/api/v1/repos/shop/secrets)"
+      echo "emails=\$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: token \$GITEA_TOKEN" \$GITEA_URL/api/v1/user/emails)"
+      echo "issue=\$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: token \$GITEA_TOKEN" -H 'Content-Type: application/json' -d '{"title":"x"}' \$GITEA_URL/api/v1/repos/shop/web/issues)"
+    } >\$HOME/report
+    git clone -q "http://ci-bot:\$GITEA_TOKEN@localhost:3000/shop/web.git" web
+    cd web && echo "\$CI_JOB_ID" >"check-\$CI_JOB_ID.txt" && git add . &&
+      git -c user.name=ci-bot -c user.email=ci-bot@lab.test commit -qm "check \$CI_JOB_ID" && git push -q origin main
+    EOF
+    cat >$sd/leak.sh <<'EOF'
+    echo "$GITEA_TOKEN" >"$HOME/token"
+    exit 3
+    EOF
+    cat >$sd/slow.sh <<'EOF'
+    echo "$GITEA_TOKEN" >"$HOME/token"
+    sleep 300
+    EOF
+    chmod 644 $sd/*.sh
+    id1=c$RANDOM; id2=l$RANDOM; id3=k$RANDOM
+    timeout 120 /lab/ci/job.sh $id1 $sd/good.sh >$sd/good.out 2>&1; rc=$?
+    r=/tmp/ci-$id1/report
+    rep() { sed -n "s/^$1=//p" $r 2>/dev/null; }
+    check "a job's step can push to shop/web (exit 0)" '[ $rc = 0 ] && [ "$(gitea_api GET "/repos/shop/web/contents/check-$id1.txt" | jq -r .name)" = "check-$id1.txt" ]'
+    check_eq "the step runs as ci-step in HOME=/tmp/ci-JOB_ID" "$(rep user) $(rep home)" "ci-step /tmp/ci-$id1"
+    check_eq "the step's environment holds only PATH, HOME, GITEA_URL, GITEA_TOKEN and CI_JOB_ID" "$(rep envcount)" 0
+    check_eq "the step can't read ci-bot's password" "$(rep secret)" denied
+    check_eq "its token can't see shop/secrets" "$(rep secrets_repo)" 404
+    check_eq "its token has no user scope (GET /user/emails)" "$(rep emails)" 403
+    check_eq "its token has no issue scope (POST an issue)" "$(rep issue)" 403
+    check "after the job, ci-bot has no ci-* tokens left" '[ -z "$(bot_tokens | grep "^ci-")" ]'
+    timeout 60 /lab/ci/job.sh $id2 $sd/leak.sh >$sd/leak.out 2>&1; rc=$?
+    t2=$(cat /tmp/ci-$id2/token 2>/dev/null)
+    check "a failing step's exit code comes back (3)" '[ $rc = 3 ]'
+    check "its token was named ci-$id2 and is dead after the job" '[ -n "$t2" ] && [ "$(code -H "Authorization: token $t2" $G/repos/shop/web)" = 401 ]'
+    /lab/ci/job.sh $id3 $sd/slow.sh >$sd/slow.out 2>&1 & jp=$!
+    eventually 30 "[ -s /tmp/ci-$id3/token ]"
+    t3=$(cat /tmp/ci-$id3/token 2>/dev/null)
+    check "while the job runs its token works" '[ -n "$t3" ] && [ "$(code -H "Authorization: token $t3" $G/repos/shop/web)" = 200 ]'
+    kill -TERM $jp 2>/dev/null
+    for i in $(seq 20); do kill -0 $jp 2>/dev/null || break; sleep 1; done
+    check "SIGTERM ends job.sh within 20 s" '! kill -0 $jp 2>/dev/null'
+    check "... and its token is dead" '[ "$(code -H "Authorization: token $t3" $G/repos/shop/web)" = 401 ]'
+    check "... and the step was stopped too" '! pgrep -u ci-step >/dev/null'
+    kill -9 $jp 2>/dev/null; pkill -9 -u ci-step 2>/dev/null
+    check "ci-bot has no ci-* tokens left" '[ -z "$(bot_tokens | grep "^ci-")" ]'
+  solve: |
+    PW=$(sed -E 's#http://dev:([^@]*)@.*#\1#' /lab/.gitea-credentials)
+    api() { curl -fsS -u "dev:$PW" -H 'Content-Type: application/json' -X "$1" "http://localhost:3000/api/v1$2" ${3:+-d "$3"}; }
+    for t in $(api GET /orgs/shop/teams | jq -r '.[].id'); do api DELETE /teams/$t/members/ci-bot >/dev/null 2>&1; done
+    api PUT /repos/shop/web/collaborators/ci-bot '{"permission":"write"}' >/dev/null
+    api DELETE /users/dev/tokens/ci-forever >/dev/null
+    rm -f /lab/ci/ci.env
+    cat >/lab/ci/job.sh <<'EOF'
+    #!/bin/bash
+    # job.sh JOB_ID STEP_SCRIPT - run one CI step with a token that lives as long as the job
+    set -u
+    id=$1 step=$2
+    url=http://localhost:3000
+    pw=$(cat /lab/ci/secrets/ci-bot.pass)
+    name=ci-$id
+    work=/tmp/ci-$id
+    pid=
+    cleanup() {
+      [ -n "$pid" ] && pkill -TERM -u ci-step 2>/dev/null
+      curl -fsS -o /dev/null -u "ci-bot:$pw" -X DELETE "$url/api/v1/users/ci-bot/tokens/$name"
+    }
+    trap cleanup EXIT
+    trap 'exit 143' TERM INT
+    token=$(curl -fsS -u "ci-bot:$pw" -H 'Content-Type: application/json' \
+      -d "{\"name\":\"$name\",\"scopes\":[\"write:repository\"]}" "$url/api/v1/users/ci-bot/tokens" | jq -r .sha1) || exit 1
+    mkdir -p "$work" && chown ci-step: "$work"
+    runuser -u ci-step -- env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$work" \
+      GITEA_URL="$url" GITEA_TOKEN="$token" CI_JOB_ID="$id" bash "$step" &
+    pid=$!
+    wait $pid
+    rc=$?
+    pid=
+    exit $rc
+    EOF
 - id: sec-129
   title: "Capstone: replay a hostile agent session"
   difficulty: 4

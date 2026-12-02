@@ -2061,6 +2061,90 @@ spec:
     validate: {message: probe, pattern: {metadata: {name: "?*"}}}
 EOF'
 }
+# kreg_start -> a registry (registry:2, no auth, plain HTTP) in namespace registry behind NodePort
+# 30500, so every node and the control plane reach it as localhost:30500: containerd, cosign
+# and Kyverno all use plain HTTP for localhost registries. Kyverno's admission controller is
+# moved onto the host network (run kyverno_install first) so that its localhost:30500 is the
+# node's NodePort too. Images pushed with kreg_push are removed from the control plane's
+# containerd on reset.
+kreg_start() {
+  k_ns registry
+  kapply <<'EOF'
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: registry, namespace: registry}
+spec:
+  selector: {matchLabels: {app: registry}}
+  template:
+    metadata: {labels: {app: registry}}
+    spec:
+      containers:
+      - name: registry
+        image: registry:2
+        env: [{name: REGISTRY_STORAGE_DELETE_ENABLED, value: "true"}]
+        ports: [{containerPort: 5000}]
+        readinessProbe: {httpGet: {path: /v2/, port: 5000}, periodSeconds: 3}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: registry, namespace: registry}
+spec:
+  type: NodePort
+  selector: {app: registry}
+  ports: [{port: 5000, targetPort: 5000, nodePort: 30500}]
+EOF
+  wait_deploy registry registry 120 && eventually 60 'curl -fsS -m 3 localhost:30500/v2/ >/dev/null' || return 1
+  on_reset 'ctr -n k8s.io images ls -q | grep "^localhost:30500/" | xargs -r ctr -n k8s.io images rm >/dev/null 2>&1'
+  if k_exists -n kyverno deploy kyverno-admission-controller; then
+    kubectl -n kyverno patch deploy kyverno-admission-controller --type=strategic \
+      -p '{"spec":{"strategy":{"type":"Recreate","rollingUpdate":null},"template":{"spec":{"hostNetwork":true,"dnsPolicy":"ClusterFirstWithHostNet"}}}}' >/dev/null &&
+      kubectl -n kyverno rollout status deploy/kyverno-admission-controller --timeout=240s >/dev/null || return 1
+    eventually 120 'kubectl apply --dry-run=server -f - >/dev/null 2>&1 <<EOF
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata: {name: kl-probe}
+spec:
+  rules:
+  - name: probe
+    match: {any: [{resources: {kinds: [ConfigMap], names: [kl-probe-none]}}]}
+    validate: {message: probe, pattern: {metadata: {name: "?*"}}}
+EOF'
+  fi
+}
+# kreg_push SOURCE REPO:TAG -> copy a pre-pulled image (its linux image for this node's
+# architecture only) to localhost:30500/REPO:TAG; prints the digest it got there
+kreg_push() {
+  local dst=localhost:30500/$2 arch
+  arch=$(dpkg --print-architecture 2>/dev/null || echo arm64)
+  ctr -n k8s.io images rm "$dst" >/dev/null 2>&1
+  ctr -n k8s.io images convert --platform "linux/$arch" --oci "$(kreg_full "$1")" "$dst" >/dev/null &&
+    ctr -n k8s.io images push --plain-http "$dst" >/dev/null || return 1
+  kreg_digest "${2%:*}" "${2##*:}"
+}
+# kreg_full IMAGE -> the fully qualified name containerd stores (nginx:1.27 -> docker.io/library/nginx:1.27)
+kreg_full() {
+  local i=$1
+  case $i in */*) ;; *) i=library/$i ;; esac
+  case ${i%%/*} in *.*|*:*|localhost) ;; *) i=docker.io/$i ;; esac
+  echo "$i"
+}
+# kreg_digest REPO TAG -> the digest that REPO:TAG points at in the lab registry now
+kreg_digest() {
+  curl -fsSI -m 5 -H 'Accept: application/vnd.oci.image.manifest.v1+json' "localhost:30500/v2/$1/manifests/$2" |
+    tr -d '\r' | awk -F': ' 'tolower($1) == "docker-content-digest" {print $2}'
+}
+# kreg_tags REPO -> its tags, one per line (signatures show up as sha256-<hex>.sig)
+kreg_tags() { curl -fsS -m 5 "localhost:30500/v2/$1/tags/list" | jq -r '.tags[]?'; }
+# kreg_sign KEY localhost:30500/REPO@DIGEST [new] -> sign with a cosign key (no password, no
+# transparency log), in the format Kyverno's verifyImages reads; "new" = cosign v3's default
+# bundle format, which Kyverno 1.19's ClusterPolicy verifyImages does NOT find
+kreg_sign() {
+  local fmt=--new-bundle-format=false
+  [ "${3:-}" = new ] && fmt=
+  COSIGN_PASSWORD= cosign sign --key "$1" --tlog-upload=false --use-signing-config=false $fmt -y "$2" >/dev/null 2>&1
+}
+# kreg_keypair DIR -> a cosign key pair without a password: DIR/cosign.key, DIR/cosign.pub
+kreg_keypair() { mkdir -p "$1" && (cd "$1" && COSIGN_PASSWORD= cosign generate-key-pair >/dev/null 2>&1); }
 # kyv_denied POLICY NS NAME [kubectl run flags...] -> a pod like that is refused at admission,
 # naming POLICY in the error (retried for a while: new policies take a few seconds to load)
 kyv_denied() {
@@ -2077,6 +2161,42 @@ kyv_mode() {
 }
 # kyv_ready POLICY -> ClusterPolicy POLICY is Ready
 kyv_ready() { eventually "${2:-60}" "[ \"\$(kubectl get clusterpolicy $1 -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status}' 2>/dev/null)\" = True ]"; }
+# gk_install -> OPA Gatekeeper v3.23.1 (bundled manifest) in namespace gatekeeper-system: one
+# webhook replica instead of three, smaller memory requests, the pre-pulled image, audit every
+# 20 seconds; returns once the webhook answers
+gk_install() {
+  zcat /opt/kubelab/gatekeeper-v3.23.1.yaml.gz |
+    sed -E -e 's/^  replicas: 3$/  replicas: 1/' -e 's/imagePullPolicy: Always/imagePullPolicy: IfNotPresent/' \
+      -e 's/^( +)- --operation=audit$/\1- --operation=audit\n\1- --audit-interval=20/' |
+    awk '/requests:/ {r=1} r && /memory: 512Mi/ {sub(/512Mi/, "256Mi"); r=0} {print}' |
+    kubectl apply --server-side --force-conflicts -f - >/dev/null || return 1
+  kubectl -n gatekeeper-system rollout status deploy/gatekeeper-controller-manager --timeout=300s >/dev/null &&
+    kubectl -n gatekeeper-system rollout status deploy/gatekeeper-audit --timeout=300s >/dev/null || return 1
+  # the webhook answers a little after the pod is Ready; a template is the first thing to work
+  eventually 120 'kubectl apply --dry-run=server -f - >/dev/null 2>&1 <<EOF
+apiVersion: templates.gatekeeper.sh/v1
+kind: ConstraintTemplate
+metadata: {name: klprobe}
+spec:
+  crd: {spec: {names: {kind: KlProbe}}}
+  targets: [{target: admission.k8s.gatekeeper.sh, rego: "package klprobe\nviolation[{\"msg\": \"x\"}] { false }"}]
+EOF'
+}
+# gk_ready TEMPLATE [SECONDS] -> ConstraintTemplate TEMPLATE compiled (status.created) with no errors
+gk_ready() {
+  eventually "${2:-60}" "[ \"\$(kubectl get constrainttemplate $1 -o json 2>/dev/null | jq -r '.status.created == true and ([.status.byPod[]?.errors[]?] | length == 0)')\" = true ]"
+}
+# gk_denied NAME 'MESSAGE-REGEX' -> applying stdin's manifest (server-side dry run) is refused by
+# Gatekeeper with a message matching MESSAGE-REGEX (retried: new constraints take a few seconds)
+gk_denied() {
+  local m; m=$(cat)
+  eventually "${GK_WAIT:-60}" "kubectl apply --dry-run=server -f - <<<$(printf '%q' "$m") 2>&1 >/dev/null | grep -E -q -- $(printf '%q' "\\[$1\\].*$2")"
+}
+# gk_allowed -> applying stdin's manifest (server-side dry run) is admitted
+gk_allowed() { kubectl apply --dry-run=server -f - >/dev/null 2>&1; }
+# gk_violations KIND NAME -> the audit's count of existing objects that break constraint KIND/NAME
+# (empty until the audit has run)
+gk_violations() { kubectl get "$1" "$2" -o jsonpath='{.status.totalViolations}' 2>/dev/null; }
 # prom_install -> the Prometheus Operator v0.94.2 and kube-state-metrics in namespace
 # monitoring, plus a Prometheus "lab" (v3.15.1) that picks up ServiceMonitors and
 # PrometheusRules labelled release=lab in any namespace, reachable as Service prometheus:9090
@@ -2251,6 +2371,128 @@ spec:
 EOF
   wait_deploy "$1" load 120
 }
+
+# ---------- Grafana helpers ----------
+# graf_install -> Grafana 13.2.5 in namespace monitoring (Deployment and Service grafana:3000,
+# admin admin/admin, no state kept: an emptyDir), provisioned from three ConfigMaps that must
+# exist first: grafana-datasources (datasource YAML files), grafana-dashboard-provider (the
+# provider YAML) and grafana-dashboards (dashboard JSON files, mounted at /var/lib/grafana/dashboards)
+graf_install() {
+  kapply <<'EOF'
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: grafana, namespace: monitoring, labels: {app: grafana}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: grafana}}
+  template:
+    metadata: {labels: {app: grafana}}
+    spec:
+      containers:
+      - name: grafana
+        image: grafana/grafana:13.2.5
+        env:
+        - {name: GF_SECURITY_ADMIN_USER, value: admin}
+        - {name: GF_SECURITY_ADMIN_PASSWORD, value: admin}
+        - {name: GF_ANALYTICS_REPORTING_ENABLED, value: "false"}
+        - {name: GF_ANALYTICS_CHECK_FOR_UPDATES, value: "false"}
+        - {name: GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES, value: "false"}
+        - {name: GF_PLUGINS_PREINSTALL_DISABLED, value: "true"}
+        - {name: GF_NEWS_NEWS_FEED_ENABLED, value: "false"}
+        - {name: GF_LOG_LEVEL, value: warn}
+        ports: [{name: http, containerPort: 3000}]
+        readinessProbe: {httpGet: {path: /api/health, port: 3000}, periodSeconds: 5}
+        resources: {requests: {memory: 128Mi, cpu: 50m}, limits: {memory: 384Mi}}
+        volumeMounts:
+        - {name: data, mountPath: /var/lib/grafana}
+        - {name: datasources, mountPath: /etc/grafana/provisioning/datasources}
+        - {name: provider, mountPath: /etc/grafana/provisioning/dashboards}
+        - {name: dashboards, mountPath: /var/lib/grafana/dashboards}
+      volumes:
+      - {name: data, emptyDir: {}}
+      - {name: datasources, configMap: {name: grafana-datasources}}
+      - {name: provider, configMap: {name: grafana-dashboard-provider}}
+      - {name: dashboards, configMap: {name: grafana-dashboards}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: grafana, namespace: monitoring, labels: {app: grafana}}
+spec:
+  selector: {app: grafana}
+  ports: [{name: http, port: 3000, targetPort: 3000}]
+EOF
+  wait_deploy monitoring grafana 300 && eventually 60 'graf_api /api/health >/dev/null'
+}
+# graf_provider -> the usual dashboard provider: every JSON file in /var/lib/grafana/dashboards,
+# re-read every 10 seconds, editable in the UI but not saved back
+graf_provider() {
+  kubectl -n monitoring create configmap grafana-dashboard-provider --dry-run=client -o yaml \
+    --from-literal=provider.yaml='apiVersion: 1
+providers:
+- name: files
+  type: file
+  updateIntervalSeconds: 10
+  allowUiUpdates: false
+  options:
+    path: /var/lib/grafana/dashboards
+    foldersFromFilesStructure: false
+' | kapply
+}
+# graf_api PATH [CURL-ARGS...] -> Grafana's HTTP API as admin (JSON on stdout; fails on HTTP errors)
+graf_api() {
+  local ip; ip=$(kubectl -n monitoring get svc grafana -o jsonpath='{.spec.clusterIP}' 2>/dev/null) || return 1
+  [ -n "$ip" ] || return 1
+  curl -fsS -m 15 -u admin:admin -H 'Content-Type: application/json' "http://$ip:3000$1" "${@:2}" 2>/dev/null
+}
+# graf_ds_ok UID -> Grafana's own health check of datasource UID passes (it can query it)
+graf_ds_ok() { [ "$(graf_api "/api/datasources/uid/$1/health" | jq -r '.status // empty' 2>/dev/null)" = OK ]; }
+# graf_panel DASH_UID 'PANEL TITLE' -> runs every query of the panel through Grafana the way the
+# browser would (its datasource, the dashboard variables' current values, last 5 minutes, 15 s
+# steps) and prints "POINTS ERRORS": how many non-null values came back, and how many queries failed
+graf_panel() {
+  local dash
+  dash=$(graf_api "/api/dashboards/uid/$1") || { echo "0 1"; return 1; }
+  python3 - "$2" "$dash" <<'PY' | while read -r line; do
+import json, re, sys
+title, dash = sys.argv[1], json.loads(sys.argv[2])["dashboard"]
+def panels(ps):
+    for p in ps:
+        yield p
+        yield from panels(p.get("panels", []))
+vars_ = {}
+for v in dash.get("templating", {}).get("list", []):
+    cur = (v.get("current") or {}).get("value")
+    if isinstance(cur, list):
+        cur = "|".join(cur)
+    if cur is not None:
+        vars_[v["name"]] = str(cur)
+def interp(s):
+    for n, val in sorted(vars_.items(), key=lambda kv: -len(kv[0])):
+        s = s.replace("${%s}" % n, val).replace("[[%s]]" % n, val)
+        s = re.sub(r"\$%s\b" % re.escape(n), lambda m: val, s)
+    return s
+ps = [p for p in panels(dash.get("panels", [])) if p.get("title") == title]
+if not ps:
+    print("NOPANEL"); sys.exit()
+p = ps[0]
+pds = p.get("datasource") or {}
+for t in p.get("targets", []):
+    ds = t.get("datasource") or pds
+    uid = interp(ds.get("uid", "")) if isinstance(ds, dict) else ""
+    q = {"refId": t.get("refId", "A"), "datasource": {"uid": uid}, "expr": interp(t.get("expr", "")),
+         "range": True, "instant": False, "intervalMs": 15000, "maxDataPoints": 40}
+    print(json.dumps({"queries": [q], "from": "now-5m", "to": "now"}))
+PY
+    if [ "$line" = NOPANEL ]; then echo "0 1"; return 1; fi
+    local out
+    out=$(graf_api /api/ds/query -X POST -d "$line") &&
+      jq -er 'if [.results[] | select(.error)] | length > 0 then error("query failed") else
+        [.results[] | .frames[]?.data.values[1:][]?[] | select(. != null)] | length end' <<<"$out" 2>/dev/null ||
+      echo ERR
+  done | awk '/^[0-9]+$/ {n += $1; next} {e++} END {print n + 0, e + 0}'
+}
+# graf_has_data DASH_UID 'PANEL TITLE' -> the panel's queries all work and return data
+graf_has_data() { local r; r=$(graf_panel "$1" "$2"); [ "${r#* }" = 0 ] && [ "${r% *}" -gt 0 ]; }
 
 # ---------- cert-manager helpers ----------
 CM_VERSION=v1.21.3
@@ -2510,6 +2752,117 @@ gv_install() {
   rm -rf "$t"
   return $rc
 }
+# cosign_install -> sigstore's cosign v3.1.6 at /usr/local/bin/cosign (SHA-256 checked), for the
+# image-signing labs; installed by the k8s bootstrap, and here again on VMs built before that
+COSIGN_VERSION=v3.1.6
+cosign_install() {
+  /usr/local/bin/cosign version 2>/dev/null | grep -q "${COSIGN_VERSION#v}" && return 0
+  local a sum t
+  case $(uname -m) in
+  aarch64) a=arm64 sum=bbb2ebc765f483cf9fac42da8763dddc2b55b350ee12ea0c44a520a6d6d52334 ;;
+  x86_64) a=amd64 sum=318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6 ;;
+  *) echo "cosign: no build for $(uname -m)" >&2; return 1 ;;
+  esac
+  t=$(mktemp)
+  curl -fsSL --retry 3 -o "$t" "https://github.com/sigstore/cosign/releases/download/$COSIGN_VERSION/cosign-linux-$a" &&
+    echo "$sum  $t" | sha256sum -c --quiet && install -m 0755 "$t" /usr/local/bin/cosign
+  local rc=$?
+  rm -f "$t"
+  return $rc
+}
+# ===== MicroVMs with Firecracker (Defensive track) =====
+# Needs /dev/kvm in the Docker VM: nested virtualization, which Lima offers on Apple M3 or newer
+# with macOS 15 or newer (kubelab turns it on there). /opt/fc holds firecracker and jailer
+# v1.18.0, Firecracker's CI guest kernel 6.1.155 (vmlinux) and rootfs.ext4: Alpine 3.22's
+# minirootfs with /sbin/kl-init (vms/kit/fc/kl-init) as PID 1.
+FC_VERSION=v1.18.0
+FC_DIR=/opt/fc
+# fc_install -> /opt/fc (all downloads SHA-256 checked); done by the Docker bootstrap
+fc_install() {
+  [ -x $FC_DIR/firecracker ] && $FC_DIR/firecracker --version 2>/dev/null | grep -q "Firecracker $FC_VERSION" &&
+    [ -s $FC_DIR/vmlinux ] && [ -s $FC_DIR/rootfs.ext4 ] && return 0
+  local a fsum ksum asum t rc
+  a=$(uname -m)
+  case $a in
+  aarch64)
+    fsum=2a6130ff0338901ff9d7fbd73ce046c6b1c6123889dc84a34d678aa53bd0c0c2
+    ksum=e3544b10603acbf3db492cb52e000d22ba202cb4b63b9add027565683e11c591
+    asum=6bf491907b705caa5fc65773fbbc1d0954530b6c455d4446f670a4c1fdcea489 ;;
+  x86_64)
+    fsum=1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd
+    ksum=e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2
+    asum=412454ed98025ad9cd910d13f3d448b184e81502baa83180e89f98d0f13674be ;;
+  *) echo "Firecracker: no build for $a" >&2; return 1 ;;
+  esac
+  t=$(mktemp -d)
+  (
+    set -e
+    cd "$t"
+    curl -fsSL --retry 3 -o fc.tgz "https://github.com/firecracker-microvm/firecracker/releases/download/$FC_VERSION/firecracker-$FC_VERSION-$a.tgz"
+    curl -fsSL --retry 3 -o vmlinux "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/$a/vmlinux-6.1.155"
+    curl -fsSL --retry 3 -o alpine.tgz "https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/$a/alpine-minirootfs-3.22.2-$a.tar.gz"
+    printf '%s  fc.tgz\n%s  vmlinux\n%s  alpine.tgz\n' $fsum $ksum $asum | sha256sum -c --quiet
+    tar -xzf fc.tgz
+    mkdir -p root $FC_DIR
+    tar -xzf alpine.tgz -C root
+    mkdir -p root/job
+    install -m 0755 /opt/kubelab/fc/kl-init root/sbin/kl-init
+    truncate -s 64M rootfs.ext4
+    mkfs.ext4 -q -d root rootfs.ext4
+    install -m 0755 release-$FC_VERSION-$a/firecracker-$FC_VERSION-$a $FC_DIR/firecracker
+    install -m 0755 release-$FC_VERSION-$a/jailer-$FC_VERSION-$a $FC_DIR/jailer
+    install -m 0644 vmlinux rootfs.ext4 $FC_DIR/
+  )
+  rc=$?
+  rm -rf "$t"
+  return $rc
+}
+# fc_ready -> Firecracker is installed, /dev/kvm exists and the lab user may use it (group kvm:
+# an ACL on /dev/kvm doesn't last, udev resets it whenever a VM starts or stops),
+# user/group fc (1500) exists for the jailer, /lab/fc belongs to the lab user. Fails with a
+# message on a VM without nested virtualization.
+fc_ready() {
+  if [ ! -c /dev/kvm ]; then
+    echo "This lab needs /dev/kvm in the Docker VM: nested virtualization, which needs an Apple M3 or" >&2
+    echo "newer Mac with macOS 15 or newer. If yours is, rebuild the VM: awesome_labs env rebuild docker" >&2
+    return 1
+  fi
+  fc_install || { echo "could not install Firecracker" >&2; return 1; }
+  getent group kvm >/dev/null || groupadd -r kvm
+  usermod -aG kvm "$(lab_user)"
+  getent group fc >/dev/null || groupadd -g 1500 fc
+  id fc >/dev/null 2>&1 || useradd -u 1500 -g fc -M -d /nonexistent -s /usr/sbin/nologin fc
+  mkdir -p /lab/fc
+  chown "$(lab_user)": /lab/fc
+  on_reset 'pkill -x firecracker; pkill -x jailer; sleep 0.5; for c in /sys/fs/cgroup/firecracker/*/; do rmdir "$c" 2>/dev/null; done; rm -rf /srv/jailer /tmp/kl-fc; true'
+}
+# fc_jobdir NAME <<'SH' -> a job directory /tmp/kl-fc/NAME (readable by all) with run.sh = stdin;
+# prints its path
+fc_jobdir() {
+  local d=/tmp/kl-fc/$1
+  rm -rf "$d"
+  mkdir -p "$d"
+  cat >"$d/run.sh"
+  chmod -R a+rX /tmp/kl-fc
+  echo "$d"
+}
+# fc_run [-r] [VAR=VALUE...] -- COMMAND... -> run COMMAND as the lab user (-r: as root) with the
+# variables set, for at most 45 s; output (stdout and stderr) in $FC_OUT, its exit code returned
+fc_run() {
+  local root=
+  [ "${1:-}" = -r ] && { root=1; shift; }
+  local envs=()
+  while [ $# -gt 0 ] && [ "$1" != -- ]; do envs+=("$1"); shift; done
+  shift
+  if [ -n "$root" ]; then
+    FC_OUT=$(env "${envs[@]}" timeout 45 "$@" 2>&1)
+  else
+    FC_OUT=$(as_user "$(printf '%q ' env "${envs[@]}") timeout 45 $(printf '%q ' "$@")" 2>&1)
+  fi
+}
+# fc_procs -> PIDs of running firecracker processes
+fc_procs() { pgrep -x firecracker; }
+
 # gv_ready -> runsc is installed (installs it on VMs built before it was added) and the job
 # image kl-job:1 exists: python:3.12-alpine with user "job" (1000) and a setuid-root copy of
 # python at /usr/local/bin/helper, the kind of leftover real images ship.
@@ -2782,6 +3135,101 @@ tw_give() {
   local f
   for f in "$@"; do install -o "$(lab_user)" -m 644 "$TW_KIT/lab/$f" "/lab/$f"; done
 }
+
+# ---------- Temporal in Go (programming: durable workflows in Go; image kl-temporal-go:1 =
+# go 1.26 + the Temporal Go SDK v1.52.0 in a module cache, offline) ----------
+TGO_IMAGE=kl-temporal-go:1
+# tgo_start [DIR] -> everything tw_start gives (the dev server, the shop's services, `temporal`),
+# plus a `go` command for the lab user (kl-temporal-go:1, offline, compiled packages kept in the
+# volume kl-gocache-tgo) and DIR (default /lab/tgo) with go.mod, go.sum and shop.go
+tgo_start() {
+  local dir=${1:-/lab/tgo}
+  tw_start || return 1
+  docker volume rm kl-gocache-tgo >/dev/null 2>&1
+  cat >/usr/local/bin/go <<'WRAP'
+#!/bin/bash
+# Lab Go for the Temporal labs: kl-temporal-go:1 (go 1.26, Temporal Go SDK offline) as you, seeing /lab.
+wd=$PWD
+case "$wd/" in /lab/*) ;; *) wd=/lab/tgo ;; esac
+tty=()
+[ -t 0 ] && [ -t 1 ] && tty=(-t)
+exec docker run --rm -i "${tty[@]}" --network none -u "$(id -u):$(id -g)" -e HOME=/tmp \
+  -e GOPATH=/tmp/gopath -v kl-gocache-tgo:/gocache -v /lab:/lab -w "$wd" kl-temporal-go:1 go "$@"
+WRAP
+  chmod 755 /usr/local/bin/go
+  on_reset 'rm -f /usr/local/bin/go; docker volume rm kl-gocache-tgo >/dev/null 2>&1'
+  mkdir -p "$dir"
+  docker run --rm "$TGO_IMAGE" cat /opt/tgo-template/go.mod >"$dir/go.mod"
+  docker run --rm "$TGO_IMAGE" cat /opt/tgo-template/go.sum >"$dir/go.sum"
+  cp "$TW_KIT/go/shop.go.txt" "$dir/shop.go"
+  chown -R "$(lab_user)": "$dir"
+}
+# tgo_build [DIR] [OUT] -> build DIR (default /lab/tgo) as the lab user into OUT (default
+# DIR/worker), a static binary; prints the compiler's errors
+tgo_build() {
+  local dir=${1:-/lab/tgo} out=${2:-}
+  [ -n "$out" ] || out=$dir/worker
+  rm -f "$out"
+  as_user "cd '$dir' && go build -o '$out' . 2>&1 | tail -15" && [ -x "$out" ]
+}
+# tgo_worker QUEUE [BINARY] -> run a worker binary (default /lab/tgo/worker) as the lab user in
+# container kl-tw-worker and wait until it polls QUEUE; fails (printing its log) if it doesn't
+tgo_worker() {
+  local q=$1 b=${2:-/lab/tgo/worker}
+  tw_stop_workers >/dev/null
+  docker run -d --name kl-tw-worker --label kl-tw=check --init --network host -u "$(id -u "$(lab_user)"):$(id -g "$(lab_user)")" \
+    -v /lab:/lab -v "$TW_DIR:$TW_DIR:ro" alpine:3.22 "$b" >/dev/null || return 1
+  if ! eventually 40 "tw_pollers $q | grep -q ."; then
+    info "your worker isn't polling task queue $q; its output:"
+    docker logs --tail 15 kl-tw-worker 2>&1 | while IFS= read -r l; do info "  $l"; done
+    return 1
+  fi
+}
+# tgo_v1 NAME -> build the kit's vms/kit/tw/go/NAME.go (with shop.go) into $TW_DIR/NAME/worker
+tgo_v1() {
+  local d=$TW_DIR/$1
+  rm -rf "$d"; mkdir -p "$d"
+  cp /lab/tgo/go.mod /lab/tgo/go.sum "$d/" && cp "$TW_KIT/go/shop.go.txt" "$d/shop.go" && cp "$TW_KIT/go/$1.go.txt" "$d/main.go"
+  chown -R "$(lab_user)": "$d"; chmod 755 "$d"
+  as_user "cd /lab && docker run --rm --network none -u \$(id -u):\$(id -g) -e HOME=/tmp -e GOPATH=/tmp/gopath -v kl-gocache-tgo:/gocache -v $d:/src -w /src $TGO_IMAGE go build -o worker . 2>&1 | tail -5" && [ -x "$d/worker" ]
+}
+
+# ---------- LangGraph (programming: durable agent graphs; image kl-langgraph:1 = python 3.12 +
+# langgraph 1.2.25 + the SQLite checkpointer) ----------
+LG_IMAGE=kl-langgraph:1
+# lg_start -> the shop's fake services on 127.0.0.1:9100 (tw_svc: call log in $TW_DIR/calls.jsonl),
+# `lgpy` for the lab user (Python with LangGraph, as you, /lab mounted, the VM's network; LG_* and
+# LAB_* variables are passed in) and /lab/lg with shop.py
+lg_start() {
+  tw_svc || return 1
+  cat >/usr/local/bin/lgpy <<WRAP
+#!/bin/bash
+# lgpy for the LangGraph labs: Python with langgraph in $LG_IMAGE, as you, seeing /lab.
+wd=\$PWD
+case "\$wd/" in /lab/*) ;; *) wd=/lab/lg ;; esac
+envs=()
+while IFS= read -r v; do envs+=(-e "\$v"); done < <(compgen -e | grep -E '^(LG_|LAB_)')
+tty=()
+[ -t 0 ] && [ -t 1 ] && tty=(-t)
+exec docker run --rm -i "\${tty[@]}" --init --label kl-lg=user --network host -u "\$(id -u):\$(id -g)" -e HOME=/tmp \\
+  -e PYTHONUNBUFFERED=1 "\${envs[@]}" -v /lab:/lab -w "\$wd" $LG_IMAGE python "\$@"
+WRAP
+  chmod 755 /usr/local/bin/lgpy
+  on_reset 'docker ps -aq --filter label=kl-lg | xargs -r docker rm -f >/dev/null 2>&1; rm -f /usr/local/bin/lgpy'
+  mkdir -p /lab/lg
+  install -o "$(lab_user)" -m 644 "$TW_KIT/lab/shop.py" /lab/lg/shop.py
+  chown "$(lab_user)": /lab/lg
+}
+# lg_run [VAR=VALUE...] -- ARGS... -> run `lgpy ARGS` in /lab/lg as the lab user (with the
+# variables set), output in $LG_OUT, exit code returned; gives up after 120 s
+lg_run() {
+  local envs=()
+  while [ $# -gt 0 ] && [ "$1" != -- ]; do envs+=("$1"); shift; done
+  shift
+  LG_OUT=$(as_user "cd /lab/lg && $(printf '%q ' env "${envs[@]}") timeout 120 lgpy $(printf '%q ' "$@")" 2>&1)
+}
+# lg_effects 'JQ-FILTER' -> how many logged calls with an effect match (e.g. '.path == "/charge" and .body.order == "x"')
+lg_effects() { tw_count "select(.effect and ($1))"; }
 
 # ---------- identity helpers (defensive: Keycloak, OIDC and SSO; images kl-keycloak:1 =
 # keycloak 26.8.2 pre-built, kl-idp:1 = python 3.12 + pyjwt + requests) ----------

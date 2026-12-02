@@ -369,6 +369,7 @@ func (m *Manager) template(env Env, vm VM) (string, error) {
 		"__TSHARK_VERSION__", TsharkVersion,
 		"__CPUS__", fmt.Sprint(vm.CPUs),
 		"__MEMORY__", vm.Memory,
+		"__NESTED__", strconv.FormatBool(NestedVirt()),
 	)
 	return r.Replace(string(b)), nil
 }

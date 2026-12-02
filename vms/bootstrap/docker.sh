@@ -196,6 +196,32 @@ RUN set -e; case "$TARGETARCH" in \
 ENV TEMPORAL_ADDRESS=127.0.0.1:7233
 DOCKERFILE
 fi
+# Go 1.26 with Temporal's Go SDK (v1.52.0) in a module cache, for the Go durable-workflow labs:
+# builds work offline. A first build's compiler output is kept in /gocache, which the labs
+# mount as a named volume (Docker copies the image's files into it), so a learner's first
+# build takes seconds instead of minutes.
+if ! docker image inspect kl-temporal-go:1 >/dev/null 2>&1; then
+  echo "==> building the Temporal Go image (go 1.26.11, Temporal Go SDK v1.52.0)"
+  docker build -q -t kl-temporal-go:1 - <<'DOCKERFILE'
+FROM golang:1.26.11-alpine
+ENV GOMODCACHE=/opt/gomod GOCACHE=/gocache GOTOOLCHAIN=local CGO_ENABLED=0 GOFLAGS=-mod=mod
+RUN set -e; mkdir -p /opt/tgo-template && cd /opt/tgo-template; \
+    go mod init lab/worker; \
+    printf 'package main\n\nimport (\n\t_ "go.temporal.io/sdk/client"\n\t_ "go.temporal.io/sdk/temporal"\n\t_ "go.temporal.io/sdk/testsuite"\n\t_ "go.temporal.io/sdk/worker"\n\t_ "go.temporal.io/sdk/workflow"\n)\n\nfunc main() {}\n' >main.go; \
+    go get go.temporal.io/sdk@v1.52.0; go mod tidy; go build -o /dev/null .; go vet . ; rm main.go; \
+    chmod -R a+rX /opt/gomod /opt/tgo-template; chmod -R a+rwX /gocache
+ENV GOPROXY=off GOSUMDB=off
+DOCKERFILE
+fi
+# LangGraph with its SQLite checkpointer, for the durable-agent labs of the Programming track
+# (no model: the labs' "model" is a scripted stand-in).
+if ! docker image inspect kl-langgraph:1 >/dev/null 2>&1; then
+  echo "==> building the LangGraph image (python 3.12, langgraph 1.2.25, langgraph-checkpoint-sqlite 3.1.3)"
+  docker build -q -t kl-langgraph:1 - <<'DOCKERFILE'
+FROM python:3.12-slim
+RUN pip install --no-cache-dir langgraph==1.2.25 langgraph-checkpoint==4.3.2 langgraph-checkpoint-sqlite==3.1.3 langchain-core==1.8.5
+DOCKERFILE
+fi
 # Keycloak for the Defensive track's identity module: built once (`kc.sh build`) so each lab's
 # server starts in ~20 s instead of ~50 s; dev-file database, health endpoints on :9000.
 if ! docker image inspect kl-keycloak:1 >/dev/null 2>&1; then
@@ -219,6 +245,13 @@ if ! /usr/local/bin/runsc --version 2>/dev/null | grep -q release- || ! docker i
   echo "==> installing gVisor (runsc) and building the sandbox job image"
   bash -c 'source /opt/kubelab/lib.sh; gv_ready' ||
     echo "==> could not install gVisor: the sandboxing exercises install it when they start"
+fi
+# Firecracker, its jailer, a guest kernel and an Alpine rootfs in /opt/fc (Defensive track's
+# microVM labs; they run only where the VM has /dev/kvm, i.e. nested virtualization)
+if [ ! -s /opt/fc/rootfs.ext4 ]; then
+  echo "==> installing Firecracker"
+  bash -c 'source /opt/kubelab/lib.sh; fc_install' ||
+    echo "==> could not install Firecracker: the microVM exercises install it when they start"
 fi
 docker builder prune -af >/dev/null 2>&1 || true
 echo "==> taking the pristine snapshot"

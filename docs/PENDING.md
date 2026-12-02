@@ -8,19 +8,19 @@ what to consolidate. The target doesn't lower the bar: a lab should carry a real
 scenario and teach a concept. The parts of this list that the existing exercises don't cover
 are not started.
 
-Exercise counts (<!-- count:total -->1,902<!-- /count --> total):
+Exercise counts (<!-- count:total -->1,920<!-- /count --> total):
 
 | Topic | Exercises | Target | Track | Module files |
 |---|---|---|---|---|
 | Docker | <!-- count:docker -->186<!-- /count --> | 250 | `docker` | `exercises/docker/` |
-| Kubernetes | <!-- count:kubernetes -->332<!-- /count --> | 250 | `kubernetes` | `exercises/kubernetes/` |
+| Kubernetes | <!-- count:kubernetes -->339<!-- /count --> | 250 | `kubernetes` | `exercises/kubernetes/` |
 | Offensive security | <!-- count:offsec -->83<!-- /count --> | 250 | `offsec` | `exercises/offsec/` |
 | Linux & systems | <!-- count:linux -->86<!-- /count --> | 250 | `linux` | `exercises/linux/` |
 | Networking | <!-- count:networking -->106<!-- /count --> | 250 | `networking` | `exercises/networking/` |
 | Cloud & platform | <!-- count:cloud -->93<!-- /count --> | 250 | `cloud` | `exercises/cloud/` |
 | Data | <!-- count:data -->78<!-- /count --> | 250 | `data` | `exercises/data/` |
-| Defensive security | <!-- count:defensive -->115<!-- /count --> | 250 | `defensive` | `exercises/defensive/` |
-| Programming | <!-- count:programming -->155<!-- /count --> | 250 | `programming` | `exercises/programming/` |
+| Defensive security | <!-- count:defensive -->119<!-- /count --> | 250 | `defensive` | `exercises/defensive/` |
+| Programming | <!-- count:programming -->162<!-- /count --> | 250 | `programming` | `exercises/programming/` |
 | Data science | <!-- count:datascience -->83<!-- /count --> | 250 | `datascience` | `exercises/datascience/` |
 | Git | <!-- count:git -->279<!-- /count --> | 250 | `git` | `exercises/git/` |
 | Terraform | <!-- count:terraform -->120<!-- /count --> | 250 | `terraform` | `exercises/terraform/` |
@@ -80,8 +80,9 @@ done.
 3. ~~**AI engineering: *Serving a model***~~ **Done** in `exercises/ai/01-serving.yaml`
    (ai-001..011, the new `ai` track; image `kl-llm:1` = llama.cpp server b12124 plus
    Qwen2.5 0.5B Q4/Q8, 1.5B Q4 and bge-small; LiteLLM v1.105.7). `llama-perplexity` (perplexity and KL divergence, ai-024) and `--cache-type-k`/`-v`
-   (ai-025) are done; Ollama is still to do (its arm64 image is 2.5 to 2.9 GB, too heavy to
-   pre-pull for one lab). Original plan: (see
+   (ai-025) are done. Ollama is left out on purpose: its arm64 image is 2.5 to 2.9 GB, too heavy
+   to pre-pull for one lab, and llama.cpp's server (which Ollama wraps) already covers GGUF,
+   quantization and the KV cache. Original plan: (see
    [AI engineering with tiny models](#ai-engineering-with-tiny-models)), **with a LiteLLM
    gateway added**: two llama.cpp servers (a 0.5B "cheap" model and a 1.5B "expensive"
    one) plus a deliberately failing upstream behind LiteLLM's proxy. Labs: virtual keys,
@@ -106,8 +107,14 @@ done.
    and the Docker socket, an nftables egress allow-list, `--oci-seccomp`, runsc `--strace`
    forensics, capstone). gVisor release 20261109.0 in the Docker bootstrap; kit in `vms/kit/gv/`.
    Kubernetes: a gVisor `RuntimeClass` (k8s-418) and a ValidatingAdmissionPolicy that makes it
-   mandatory per namespace (k8s-419); the k8s nodes get runsc in `k8s-prepull.sh`. Still to do:
-   Firecracker (needs nested virtualization: Apple M3 or newer). Original plan: (Defensive security or Docker track). Run
+   mandatory per namespace (k8s-419); the k8s nodes get runsc in `k8s-prepull.sh`. Firecracker
+   is done in `exercises/defensive/13-firecracker.yaml` (sec-131..133: a job in a microVM described
+   by one JSON file, a sandbox that kept state between jobs and had no time limit, the jailer
+   with its own user, namespaces and cgroup). Firecracker v1.18.0, its CI guest kernel 6.1.155 and
+   an Alpine rootfs with `vms/kit/fc/kl-init` in `/opt/fc`. They need `/dev/kvm` in the Docker VM:
+   kubelab turns on Lima's `nestedVirtualization` only on Apple M3 or newer with macOS 15 or newer
+   (`internal/lab/nested.go`, `AWESOME_LABS_NESTED=0|1` overrides); elsewhere their setup stops
+   with a message. Original plan: (Defensive security or Docker track). Run
    generated code under `runsc` (arm64 works) in the Docker VM: no network or an egress
    allow-list in nftables, seccomp, read-only root, CPU/memory/pids limits, no secrets
    mounted. Checks attempt escapes, network calls, fork bombs and reading host files.
@@ -119,7 +126,14 @@ done.
    killed, approval by signal with a query and a timer, a saga with compensations, schedules,
    replay tests, `workflow.patched()` with runs in flight, continue-as-new, an order-pipeline
    capstone). Image `kl-temporal:1` (temporal CLI 1.10.1, temporalio 1.36.1); kit in
-   `vms/kit/tw/`. LangGraph and the Go SDK are not done. Original plan: Temporal's dev server (single
+   `vms/kit/tw/`. The Go SDK is done in `exercises/programming/13-durable-workflows-go.yaml`
+   (prog-156..159: first workflow, retries and non-retryable errors, signal/query/timer approval,
+   `workflow.GetVersion` with runs in flight; image `kl-temporal-go:1` = Go 1.26 + SDK v1.52.0,
+   offline). LangGraph is done in `exercises/programming/14-langgraph.yaml` (prog-160..162: SQLite
+   checkpoints that let a crashed job carry on, `interrupt()` and `Command(resume=...)` for a human
+   decision, a node that charged twice because LangGraph re-runs a node from its start; image
+   `kl-langgraph:1` = langgraph 1.2.25; `durability="sync"` matters: the default writes
+   checkpoints in the background and a crash can repeat a finished step). Original plan: Temporal's dev server (single
    binary) with Python or Go workers. Retries with backoff, activity timeouts,
    idempotent activities, a human-approval step via a signal, a worker killed mid-run that
    resumes where it left off, a workflow change that breaks determinism. Optionally
@@ -152,7 +166,9 @@ done.
    (sec-125..129: a container without the home directory, SSH agent, Docker socket or host
    network; a PreToolUse-style policy hook; a hash-chained audit log; a server-side
    pre-receive secret scan; a capstone replaying a hostile session; kit `vms/kit/agent/`).
-   The scoped-token lab (Gitea tokens can't expire) is not done. Original plan:
+   The scoped-token lab is sec-130: a token per CI job with only the scopes it needs, minted by
+   the job and deleted when it ends (also on failure and SIGTERM), since Gitea tokens can't
+   expire. Original plan:
    (Defensive security track; overlaps item 5). A coding
    agent is untrusted code with your credentials. Labs: a devcontainer with no host home
    directory and no SSH agent, an egress allow-list (package mirror and Git server only),
@@ -472,8 +488,8 @@ then GitOps for Kubernetes, then Git LFS.
 | Gap | The lab | Runs on | Notes |
 |---|---|---|---|
 | **GitOps with Argo CD or Flux** | Done with Argo CD in `exercises/kubernetes/24-gitops-argocd.yaml` (k8s-394..401), on an in-cluster Gitea | | |
-| **Prometheus and Grafana in the cluster** | Prometheus Operator part done in `exercises/kubernetes/26-prometheus-operator.yaml` (k8s-410..417). Still open: a Grafana dashboard with no data (the image is already cached) | k8s lab | See *Observability* (Cloud & platform) and *Prometheus and alerting* (Shared lab foundations) |
-| **Policy engines** | Kyverno done in `exercises/kubernetes/25-kyverno.yaml` (k8s-402..409). Still open: Gatekeeper constraint templates, Kyverno image verification (see *Supply chain*) | k8s lab | Built-in CEL policies are covered already |
+| **Prometheus and Grafana in the cluster** | Done in `exercises/kubernetes/26-prometheus-operator.yaml` (k8s-410..417; Grafana 13.2.5 provisioned from ConfigMaps: a datasource uid the dashboard doesn't use, k8s-432, and three panels blank for three reasons, k8s-433) | k8s lab | See *Observability* (Cloud & platform) and *Prometheus and alerting* (Shared lab foundations) |
+| **Policy engines** | Kyverno done in `exercises/kubernetes/25-kyverno.yaml` (k8s-402..409; image verification with cosign keys against an in-cluster registry, k8s-437..438). Gatekeeper v3.23.1 done in `exercises/kubernetes/29-gatekeeper.yaml` (k8s-434..436: a ConstraintTemplate in Rego, audit then enforce, a policy that matched nothing) | k8s lab | Built-in CEL policies are covered already |
 | **CKS-level security** | AppArmor profiles on pods, custom seccomp profiles from the kubelet's directory, Falco catching a shell in a container, cosign-signed images with signature checks at admission, Trivy scans, kube-bench findings | k8s lab | seccomp has two exercises so far. See *Supply chain* (Security) |
 | **Autoscaling beyond the HPA** | VPA recommendations, an HPA on a custom metric (prometheus-adapter), scaling from zero | k8s lab | KEDA already has a row in *Even more ideas* |
 | **Volume snapshots and expansion** | Snapshot a PVC, restore it to a new claim, clone a volume, grow one that's full | k8s lab; csi-driver-host-path | local-path supports neither, so this needs a CSI driver |
