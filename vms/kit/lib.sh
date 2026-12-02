@@ -2812,6 +2812,7 @@ fc_install() {
     install -m 0755 release-$FC_VERSION-$a/firecracker-$FC_VERSION-$a $FC_DIR/firecracker
     install -m 0755 release-$FC_VERSION-$a/jailer-$FC_VERSION-$a $FC_DIR/jailer
     install -m 0644 vmlinux rootfs.ext4 $FC_DIR/
+    install -m 0644 rootfs.ext4 $FC_DIR/rootfs.pristine
   )
   rc=$?
   rm -rf "$t"
@@ -2828,8 +2829,21 @@ fc_ready() {
     return 1
   fi
   fc_install || { echo "could not install Firecracker" >&2; return 1; }
-  getent group kvm >/dev/null || groupadd -r kvm
-  usermod -aG kvm "$(lab_user)"
+  # the lab user joins the group that owns /dev/kvm (in a container its gid can differ from "kvm")
+  local g kg
+  g=$(stat -c %g /dev/kvm); kg=$(getent group "$g" | cut -d: -f1)
+  if [ -z "$kg" ]; then
+    if getent group kvm >/dev/null; then groupmod -g "$g" kvm; else groupadd -g "$g" kvm; fi
+    kg=kvm
+  fi
+  usermod -aG "$kg" "$(lab_user)"
+  # the shared root image: a run that opened it writable leaves it dirty, and then no read-only
+  # boot can mount it; start every lab from the pristine copy
+  if [ ! -s $FC_DIR/rootfs.pristine ]; then
+    e2fsck -fy $FC_DIR/rootfs.ext4 >/dev/null 2>&1
+    cp $FC_DIR/rootfs.ext4 $FC_DIR/rootfs.pristine
+  fi
+  cmp -s $FC_DIR/rootfs.ext4 $FC_DIR/rootfs.pristine || cp $FC_DIR/rootfs.pristine $FC_DIR/rootfs.ext4
   getent group fc >/dev/null || groupadd -g 1500 fc
   id fc >/dev/null 2>&1 || useradd -u 1500 -g fc -M -d /nonexistent -s /usr/sbin/nologin fc
   mkdir -p /lab/fc

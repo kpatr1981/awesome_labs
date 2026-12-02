@@ -179,6 +179,606 @@ exercises:
     }
     JSON
 
+- id: sec-151
+  title: Four microVMs that never ran the job
+  difficulty: 2
+  kind: fix
+  tags: [firecracker, microvm, troubleshooting, console, boot]
+  tutorial: |
+    **What you're learning.** Reading the three places a Firecracker microVM tells you what went wrong: Firecracker's own error, the guest kernel's console, and silence.
+
+    ### Where the failure shows
+
+    | Symptom | Where it comes from | Typical cause |
+    |---|---|---|
+    | `Firecracker exiting with error. exit_code=1` and a `RunWithoutApiError(...)` chain | Firecracker, **before** the guest starts | a path that can't be opened, a value it refuses |
+    | kernel messages ending in `Kernel panic` and `Rebooting in 1 seconds` | the **guest kernel** | it booted, but couldn't run `init=` or mount its root |
+    | nothing at all, exit code 0 | the guest ran, but its console isn't connected | `console=ttyS0` missing from `boot_args` |
+
+    The error chains are long but precise; read them from the inside out:
+
+    ```text
+    BlockDevice(CreateBlockDevice(VirtioBackend(BackingFile(Os { ... PermissionDenied ... }, "/opt/fc/rootfs.ext4"))))
+    ```
+
+    = "creating the block device failed because the **backing file** couldn't be opened: **permission denied** on `/opt/fc/rootfs.ext4`". A drive that isn't `is_read_only` is opened for **writing**, and the lab user may only read the shared root image (which is how it should be).
+
+    The kernel console only appears with `console=ttyS0`. Removing `quiet` from `boot_args` shows every boot message, which helps when the panic message alone isn't enough.
+
+    ### Commands you'll use
+
+    ```bash
+    /lab/fc/try.sh /lab/fc/vms/a.json /lab/fc/jobs/hello
+    jq . /lab/fc/vms/a.json
+    jq '."boot-source"' /lab/fc/vms/*.json
+    ls -l /opt/fc/
+    ```
+
+    ### Common mistakes
+
+    - Fixing a permission error by making the shared root image writable for everyone: one job could then plant files for all later ones.
+    - Changing `try.sh` instead of the VM descriptions.
+    - Copying one working file over the four others: they must keep their own settings.
+
+    ### Check your work
+
+    `try.sh` prints the job's output for each of the four, and `echo $?` is the job's exit code.
+  scenario: |
+    Four microVM descriptions in **`/lab/fc/vms/`** (`a.json` to `d.json`) were written by
+    hand, and none of them runs a job. **`/lab/fc/try.sh CONFIG JOBDIR`** boots one with
+    the job in JOBDIR and prints what happened.
+
+    Find the mistake in each file and fix it, so that every one of them:
+
+    - boots `/opt/fc/vmlinux` with `/sbin/kl-init` as PID 1 and shows the job's output;
+    - keeps the root drive `/opt/fc/rootfs.ext4` **read-only**, and has no network;
+    - keeps its own vCPU and memory settings.
+
+    Don't change `try.sh`. A sample job is in `/lab/fc/jobs/hello`.
+  hints:
+    - "Run `try.sh` on each and read the end of the output: a Firecracker error, a kernel panic, or nothing at all are three different kinds of problem."
+    - "Silence means the console isn't on `ttyS0`; a panic about init means `init=` points at a file that isn't in the guest; `PermissionDenied` on the root image means the drive is opened for writing."
+  solution: |
+    ```bash
+    for v in a b c d; do echo "== $v"; /lab/fc/try.sh /lab/fc/vms/$v.json /lab/fc/jobs/hello; done
+    ```
+    The four mistakes (the letters are shuffled per lab):
+
+    - `console=ttyS0` missing from `boot_args`: the VM runs and prints nothing;
+    - `kernel_image_path` is `/opt/fc/vmlinuz`: Firecracker can't open the kernel;
+    - `init=/sbin/kl-start`: the guest kernel panics, no such init;
+    - the root drive has `"is_read_only": false`: the lab user may not open the shared image for writing.
+
+    Fix each with an editor or `jq`, for example:
+    ```bash
+    f=/lab/fc/vms/b.json
+    jq '(.drives[] | select(.is_root_device)).is_read_only = true' $f > /tmp/x && mv /tmp/x $f
+    ```
+  setup: |
+    fc_ready || exit 1
+    lab_file /lab/fc/try.sh 0755 <<'SH'
+    #!/bin/bash
+    # try.sh CONFIG JOBDIR -> boot the microVM described by CONFIG with JOBDIR as its second drive
+    # (job.ext4 in the run's directory), print the job's output and exit with its exit code.
+    set -u
+    cfg=$(realpath "${1:?usage: try.sh CONFIG JOBDIR}")
+    job=${2:?usage: try.sh CONFIG JOBDIR}
+    run=$(mktemp -d /tmp/try.XXXXXX)
+    trap 'rm -rf "$run"' EXIT
+    truncate -s 16M "$run/job.ext4"
+    mkfs.ext4 -q -d "$job" "$run/job.ext4" || exit 125
+    cd "$run"   # paths in the config that aren't absolute are relative to this directory
+    timeout -k 5 30 /opt/fc/firecracker --no-api --config-file "$cfg" --level Error </dev/null 2>&1 | tr -d '\r' >console.log
+    sed -n '/^=== kl-job start/,/^=== kl-job exit/{/^=== kl-job/d;p}' console.log
+    rc=$(sed -n 's/^=== kl-job exit \([0-9]*\).*/\1/p' console.log)
+    if [ -z "$rc" ]; then
+      echo "try: the microVM didn't run the job. Firecracker and the guest said:" >&2
+      grep -v '^[[:space:]]*$' console.log | tail -12 >&2
+      exit 125
+    fi
+    exit "$rc"
+    SH
+    lab_file /lab/fc/jobs/hello/run.sh <<'SH'
+    echo "hello from $(uname -n), kernel $(uname -r), $(nproc) CPU"
+    SH
+    md5sum /lab/fc/try.sh > $KL_STATE/fc-try.md5
+    mkdir -p /lab/fc/vms; rm -f $KL_STATE/fc-vms
+    faults=(console kernel init rootrw); letters=($(printf '%s\n' a b c d | shuf))
+    for i in 0 1 2 3; do
+      f=${faults[$i]}; l=${letters[$i]}; cpus=$((i % 2 + 1)); mem=$((128 + 64 * i))
+      kernel=/opt/fc/vmlinux; args="console=ttyS0 reboot=k panic=1 quiet init=/sbin/kl-init"; ro=true
+      case $f in
+        console) args="reboot=k panic=1 quiet init=/sbin/kl-init" ;;
+        kernel) kernel=/opt/fc/vmlinuz ;;
+        init) args="console=ttyS0 reboot=k panic=1 quiet init=/sbin/kl-start" ;;
+        rootrw) ro=false ;;
+      esac
+      jq -n --arg k "$kernel" --arg a "$args" --argjson ro $ro --argjson c $cpus --argjson m $mem '{
+        "boot-source": {kernel_image_path: $k, boot_args: $a},
+        drives: [
+          {drive_id: "rootfs", path_on_host: "/opt/fc/rootfs.ext4", is_root_device: true, is_read_only: $ro},
+          {drive_id: "job", path_on_host: "job.ext4", is_root_device: false, is_read_only: true}],
+        "machine-config": {vcpu_count: $c, mem_size_mib: $m}}' > /lab/fc/vms/$l.json
+      echo "$l $cpus $mem" >> $KL_STATE/fc-vms
+    done
+    chown -R "$(lab_user):" /lab/fc
+  check: |
+    pkill -x firecracker
+    check "try.sh is unchanged" 'md5sum -c --quiet $KL_STATE/fc-try.md5'
+    info=$(fc_jobdir info <<'J'
+    echo "kernel=$(uname -r)"
+    echo "cpus=$(nproc)"
+    echo "mem=$(awk '/MemTotal/ {print $2}' /proc/meminfo)"
+    echo "write=$(touch /etc/x 2>/dev/null && echo yes || echo no)"
+    echo "links=$(ls /sys/class/net | tr '\n' ' ')"
+    exit 3
+    J
+    )
+    while read -r l cpus mem; do
+      f=/lab/fc/vms/$l.json
+      fc_run -- /lab/fc/try.sh "$f" "$info"; rc=$?
+      get() { sed -n "s/^$1=//p" <<<"$FC_OUT" | head -1; }
+      check "$l.json runs the job under the guest kernel, exit code back (exit $rc)" '[ $rc = 3 ] && [ "$(get kernel)" = 6.1.155+ ]'
+      check_eq "$l.json keeps its vCPUs" "$(get cpus)" "$cpus"
+      check "$l.json keeps its memory ($mem MiB)" '[ "$(jq ".\"machine-config\".mem_size_mib" $f)" = $mem ]'
+      check "$l.json: read-only root, no network" '[ "$(get write)" = no ] && [ "$(get links)" = "lo " ] && [ "$(jq "[.drives[] | select(.is_root_device)][0] | .path_on_host, .is_read_only" -c $f | xargs)" = "/opt/fc/rootfs.ext4 true" ]'
+    done < $KL_STATE/fc-vms
+    pkill -x firecracker
+  solve: |
+    cd /lab/fc/vms
+    for f in *.json; do
+      jq '."boot-source".kernel_image_path = "/opt/fc/vmlinux"
+          | ."boot-source".boot_args = "console=ttyS0 reboot=k panic=1 quiet init=/sbin/kl-init"
+          | (.drives[] | select(.is_root_device)).is_read_only = true' "$f" > /tmp/kl-x.json && mv /tmp/kl-x.json "$f"
+    done
+
+- id: sec-152
+  title: The job that ran out of room
+  difficulty: 1
+  kind: fix
+  tags: [firecracker, memory, tmpfs, sizing]
+  tutorial: |
+    **What you're learning.** Where a job's files go inside the lab microVMs (memory, not disk), and sizing a microVM's memory from that.
+
+    ### The idea
+
+    The guest's root drive is read-only, so `kl-init` runs every job in **`/tmp`**, a **tmpfs**: a file system that lives in the guest's **RAM**. Two consequences:
+
+    - its size is limited: by default a tmpfs may grow to **half** of the guest's memory (`MemTotal`), so with `mem_size_mib: 128` a job can write about 60 MB;
+    - what the job writes there disappears when the microVM ends: nothing is left for the next job.
+
+    A probe job shows the numbers:
+
+    ```bash
+    mkdir -p /tmp/probe && cat > /tmp/probe/run.sh <<'EOF'
+    awk '/MemTotal/ {print $2 " kB RAM"}' /proc/meminfo
+    df -m /tmp
+    EOF
+    /lab/fc/sandbox.sh /tmp/probe
+    ```
+
+    `MemTotal` is a little less than `mem_size_mib`: the guest kernel keeps some for itself.
+
+    ### Commands you'll use
+
+    ```bash
+    /lab/fc/sandbox.sh /lab/fc/jobs/render; echo "exit $?"
+    jq '."machine-config"' /lab/fc/vm.json
+    ```
+
+    ### Common mistakes
+
+    - Giving every job 2 GiB "to be safe": memory is what limits how many microVMs fit on a host.
+    - Changing the job to write somewhere else: the root is read-only, `/tmp` is the only writable place.
+
+    ### Check your work
+
+    The render job prints `rendered` and exits 0, and a probe job shows a `/tmp` big enough for it.
+  scenario: |
+    **`/lab/fc/sandbox.sh JOBDIR`** runs a job in a microVM described by
+    **`/lab/fc/vm.json`**. The job in **`/lab/fc/jobs/render`** fails every time.
+
+    Find out why, and change the memory in `vm.json` to the **smallest power of two (in
+    MiB)** with which the job succeeds. Change nothing else, neither in `vm.json` nor in
+    the job or `sandbox.sh`.
+  hints:
+    - "The job's error says what ran out. Where is `/tmp` inside the guest? Try a probe job with `df -m /tmp`."
+    - "A tmpfs may use half of the guest's RAM. The job needs about 150 MB in `/tmp`: 128 and 256 MiB of RAM aren't enough."
+  solution: |
+    ```bash
+    /lab/fc/sandbox.sh /lab/fc/jobs/render        # No space left on device
+    mkdir -p /tmp/probe && echo 'df -m /tmp' > /tmp/probe/run.sh && /lab/fc/sandbox.sh /tmp/probe
+    jq '."machine-config".mem_size_mib = 512' /lab/fc/vm.json > /tmp/vm.json && mv /tmp/vm.json /lab/fc/vm.json
+    /lab/fc/sandbox.sh /lab/fc/jobs/render
+    ```
+    A tmpfs may grow to half of the guest's RAM: the 150 MB the job writes need more than
+    300 MB of `MemTotal`, so 512 MiB is the smallest power of two that works.
+  setup: |
+    fc_ready || exit 1
+    lab_file /lab/fc/sandbox.sh 0755 <<'SH'
+    #!/bin/bash
+    # sandbox.sh JOBDIR -> run JOBDIR/run.sh in a fresh microVM described by vm.json (next to this
+    # script), print its output and exit with its exit code.
+    set -u
+    job=${1:?usage: sandbox.sh JOBDIR}
+    here=$(cd "$(dirname "$0")" && pwd)
+    run=$(mktemp -d /tmp/sandbox.XXXXXX)
+    trap 'rm -rf "$run"' EXIT
+    truncate -s 16M "$run/job.ext4"
+    mkfs.ext4 -q -d "$job" "$run/job.ext4" || exit 125
+    cd "$run"
+    timeout -k 5 60 /opt/fc/firecracker --no-api --config-file "$here/vm.json" --level Error </dev/null 2>&1 | tr -d '\r' >console.log
+    sed -n '/^=== kl-job start/,/^=== kl-job exit/{/^=== kl-job/d;p}' console.log
+    rc=$(sed -n 's/^=== kl-job exit \([0-9]*\).*/\1/p' console.log)
+    if [ -z "$rc" ]; then
+      echo "sandbox: the microVM didn't run the job; the end of its console:" >&2
+      tail -15 console.log >&2
+      exit 125
+    fi
+    exit "$rc"
+    SH
+    lab_file /lab/fc/vm.json <<'JSON'
+    {
+      "boot-source": {
+        "kernel_image_path": "/opt/fc/vmlinux",
+        "boot_args": "console=ttyS0 reboot=k panic=1 quiet init=/sbin/kl-init"
+      },
+      "drives": [
+        {"drive_id": "rootfs", "path_on_host": "/opt/fc/rootfs.ext4", "is_root_device": true, "is_read_only": true},
+        {"drive_id": "job", "path_on_host": "job.ext4", "is_root_device": false, "is_read_only": true}
+      ],
+      "machine-config": {"vcpu_count": 1, "mem_size_mib": 128}
+    }
+    JSON
+    lab_file /lab/fc/jobs/render/run.sh <<'SH'
+    set -e
+    echo "rendering 15 frames of 10 MB into $(pwd)..."
+    for i in $(seq -w 1 15); do head -c 10000000 /dev/zero > frame-$i.raw; done
+    cat frame-*.raw | md5sum | cut -c1-12
+    echo rendered
+    SH
+    jq -S 'del(."machine-config".mem_size_mib)' /lab/fc/vm.json > $KL_STATE/fc-vm-rest.json
+    md5sum /lab/fc/sandbox.sh /lab/fc/jobs/render/run.sh > $KL_STATE/fc-files.md5
+  check: |
+    pkill -x firecracker
+    check "sandbox.sh and the job are unchanged" 'md5sum -c --quiet $KL_STATE/fc-files.md5'
+    check "vm.json is unchanged apart from the memory" '[ "$(jq -S "del(.\"machine-config\".mem_size_mib)" /lab/fc/vm.json 2>/dev/null)" = "$(cat $KL_STATE/fc-vm-rest.json)" ]'
+    check_eq "mem_size_mib" "$(jq '."machine-config".mem_size_mib' /lab/fc/vm.json 2>/dev/null)" 512
+    fc_run -- /lab/fc/sandbox.sh /lab/fc/jobs/render; rc=$?
+    check "the render job succeeds (exit $rc)" '[ $rc = 0 ] && grep -qx rendered <<<"$FC_OUT"'
+    pkill -x firecracker
+  solve: |
+    jq '."machine-config".mem_size_mib = 512' /lab/fc/vm.json > /tmp/kl-vm.json && mv /tmp/kl-vm.json /lab/fc/vm.json
+
+- id: sec-153
+  title: Look around inside a microVM
+  difficulty: 1
+  kind: build
+  tags: [firecracker, isolation, probe, guest]
+  tutorial: |
+    **What you're learning.** Finding out what a job can see from **inside** a microVM: its own kernel, CPUs, memory, disks and network, and none of the host's files.
+
+    ### The idea
+
+    The best way to know what a sandbox exposes is to run a **probe job**: a script that prints what it finds, run exactly like a real job.
+
+    ```bash
+    mkdir -p /tmp/probe
+    cat > /tmp/probe/run.sh <<'EOF'
+    echo "kernel=$(uname -r)"
+    echo "cpus=$(nproc)"
+    awk '/MemTotal/ {print "mem_kb=" $2}' /proc/meminfo
+    ls /dev/vd*
+    ls /sys/class/net
+    ls /
+    EOF
+    /lab/fc/sandbox.sh /tmp/probe
+    ```
+
+    | Inside the guest | Comes from |
+    |---|---|
+    | `uname -r` | the **guest** kernel (`/opt/fc/vmlinux`), not the host's |
+    | `nproc`, `MemTotal` | `machine-config` |
+    | `/dev/vda`, `/dev/vdb`... | the `drives` list: root first, then the others in order |
+    | `/sys/class/net` | `lo`, plus one interface per `network-interfaces` entry |
+    | `/` | the root drive's files only: the host's `/lab`, `/home`, `/etc` aren't there |
+
+    ### Commands you'll use
+
+    ```bash
+    jq . /lab/fc/vm.json
+    uname -r; nproc            # on the host, for comparison
+    ```
+
+    ### Common mistakes
+
+    - Answering from `vm.json` and the host instead of measuring: the question is what the **job** sees.
+    - Counting partitions or `/dev/vd*` that a job created: list the block devices once, at the start.
+
+    ### Check your work
+
+    Run your probe twice: the answers don't change.
+  scenario: |
+    **`/lab/fc/sandbox.sh JOBDIR`** runs jobs in microVMs described by
+    **`/lab/fc/vm.json`**. Find out what a job sees, by running jobs of your own, and write
+    the answers to **`/lab/fc/answers.txt`**, one `key=value` per line:
+
+    | key | value |
+    |---|---|
+    | `kernel` | the kernel release the job runs under (`uname -r`) |
+    | `cpus` | the number of CPUs it sees |
+    | `mem_mb` | its `MemTotal` in MiB, rounded down (kB ÷ 1024) |
+    | `disks` | the number of block devices `/dev/vd*` |
+    | `interfaces` | its network interfaces other than `lo`, or `none` |
+    | `host_lab` | `yes` if it can see a `/lab` directory, else `no` |
+  hints:
+    - "Write a `run.sh` that prints each of the six things, put it in a directory, and run `/lab/fc/sandbox.sh DIR`."
+    - "`uname -r`, `nproc`, `awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo`, `ls /dev/vd* | wc -l`, `ls /sys/class/net`, `[ -d /lab ]`."
+  solution: |
+    ```bash
+    mkdir -p /tmp/probe
+    cat > /tmp/probe/run.sh <<'EOF'
+    echo "kernel=$(uname -r)"
+    echo "cpus=$(nproc)"
+    echo "mem_mb=$(awk '/MemTotal/ {print int($2 / 1024)}' /proc/meminfo)"
+    echo "disks=$(ls /dev/vd* | wc -l)"
+    n=$(ls /sys/class/net | grep -vx lo | xargs); echo "interfaces=${n:-none}"
+    echo "host_lab=$([ -d /lab ] && echo yes || echo no)"
+    EOF
+    /lab/fc/sandbox.sh /tmp/probe | tee /lab/fc/answers.txt
+    ```
+  setup: |
+    fc_ready || exit 1
+    lab_file /lab/fc/sandbox.sh 0755 <<'SH'
+    #!/bin/bash
+    # sandbox.sh JOBDIR -> run JOBDIR/run.sh in a fresh microVM described by vm.json (next to this
+    # script), print its output and exit with its exit code. Extra drives: scratch.ext4.
+    set -u
+    job=${1:?usage: sandbox.sh JOBDIR}
+    here=$(cd "$(dirname "$0")" && pwd)
+    run=$(mktemp -d /tmp/sandbox.XXXXXX)
+    trap 'rm -rf "$run"' EXIT
+    truncate -s 16M "$run/job.ext4" "$run/scratch.ext4"
+    mkfs.ext4 -q -d "$job" "$run/job.ext4" || exit 125
+    cd "$run"
+    timeout -k 5 60 /opt/fc/firecracker --no-api --config-file "$here/vm.json" --level Error </dev/null 2>&1 | tr -d '\r' >console.log
+    sed -n '/^=== kl-job start/,/^=== kl-job exit/{/^=== kl-job/d;p}' console.log
+    rc=$(sed -n 's/^=== kl-job exit \([0-9]*\).*/\1/p' console.log)
+    if [ -z "$rc" ]; then
+      echo "sandbox: the microVM didn't run the job; the end of its console:" >&2
+      tail -15 console.log >&2
+      exit 125
+    fi
+    exit "$rc"
+    SH
+    cpus=$((RANDOM % 2 + 1)); mem=$(( (RANDOM % 3 + 2) * 64 )); extra=$((RANDOM % 2))
+    jq -n --argjson c $cpus --argjson m $mem --argjson x $extra '{
+      "boot-source": {kernel_image_path: "/opt/fc/vmlinux", boot_args: "console=ttyS0 reboot=k panic=1 quiet init=/sbin/kl-init"},
+      drives: ([
+        {drive_id: "rootfs", path_on_host: "/opt/fc/rootfs.ext4", is_root_device: true, is_read_only: true},
+        {drive_id: "job", path_on_host: "job.ext4", is_root_device: false, is_read_only: true}]
+        + (if $x == 1 then [{drive_id: "scratch", path_on_host: "scratch.ext4", is_root_device: false, is_read_only: false}] else [] end)),
+      "machine-config": {vcpu_count: $c, mem_size_mib: $m}}' > /lab/fc/vm.json
+    chown -R "$(lab_user):" /lab/fc
+    md5sum /lab/fc/sandbox.sh /lab/fc/vm.json > $KL_STATE/fc-files.md5
+  check: |
+    pkill -x firecracker
+    check "sandbox.sh and vm.json are unchanged" 'md5sum -c --quiet $KL_STATE/fc-files.md5'
+    probe=$(fc_jobdir probe <<'J'
+    echo "kernel=$(uname -r)"
+    echo "cpus=$(nproc)"
+    echo "mem_mb=$(awk '/MemTotal/ {print int($2 / 1024)}' /proc/meminfo)"
+    echo "disks=$(ls /dev/vd* | wc -l)"
+    n=$(ls /sys/class/net | grep -vx lo | xargs); echo "interfaces=${n:-none}"
+    echo "host_lab=$([ -d /lab ] && echo yes || echo no)"
+    J
+    )
+    fc_run -- /lab/fc/sandbox.sh "$probe"
+    for k in kernel cpus mem_mb disks interfaces host_lab; do
+      want=$(sed -n "s/^$k=//p" <<<"$FC_OUT" | head -1)
+      check_eq "$k" "$(sed -n "s/^$k[[:space:]]*=[[:space:]]*//p" /lab/fc/answers.txt 2>/dev/null | head -1 | sed 's/[[:space:]]*$//')" "$want"
+    done
+    pkill -x firecracker
+  solve: |
+    mkdir -p /tmp/probe
+    cat > /tmp/probe/run.sh <<'EOF'
+    echo "kernel=$(uname -r)"
+    echo "cpus=$(nproc)"
+    echo "mem_mb=$(awk '/MemTotal/ {print int($2 / 1024)}' /proc/meminfo)"
+    echo "disks=$(ls /dev/vd* | wc -l)"
+    n=$(ls /sys/class/net | grep -vx lo | xargs); echo "interfaces=${n:-none}"
+    echo "host_lab=$([ -d /lab ] && echo yes || echo no)"
+    EOF
+    # (through sudo -u: a fresh login with the kvm group, as a new terminal would have)
+    sudo -u "$(id -un)" /lab/fc/sandbox.sh /tmp/probe > /lab/fc/answers.txt
+
+- id: sec-154
+  title: Get the results out of the microVM
+  difficulty: 2
+  kind: fix
+  tags: [firecracker, drives, output, debugfs]
+  tutorial: |
+    **What you're learning.** Getting files **out** of a microVM safely: a fresh, empty, writable drive per job, read on the host after the microVM has ended.
+
+    ### The idea
+
+    The guest has no shared folders with the host, which is the point. A job that produces files needs a drive to write them to:
+
+    1. Before the run: an **empty** file system just for this job.
+       ```bash
+       truncate -s 32M "$run/out.ext4" && mkfs.ext4 -q "$run/out.ext4"
+       ```
+    2. In the VM description: a **third**, writable drive, so the guest sees it as `/dev/vdc`:
+       ```json
+       {"drive_id": "out", "path_on_host": "out.ext4", "is_root_device": false, "is_read_only": false}
+       ```
+    3. The job mounts it, writes, and unmounts (the jobs here do that themselves).
+    4. After the microVM has ended: copy the files out **without mounting** the image (mounting a file system a guest wrote is itself a risk, and needs root). `debugfs` reads ext4 images as a normal user:
+       ```bash
+       debugfs -R "rdump / $outdir" "$run/out.ext4" 2>/dev/null
+       rm -rf "$outdir/lost+found"
+       ```
+       Run as a normal user, `rdump` warns that it can't keep the files' owner (root in the guest): harmless.
+
+    A **new** image for every job: reusing one would hand a job's files to the next.
+
+    ### Commands you'll use
+
+    ```bash
+    /lab/fc/sandbox.sh /lab/fc/jobs/report /tmp/results; echo "exit $?"
+    find /tmp/results
+    debugfs -R "ls -l /" out.ext4
+    ```
+
+    ### Common mistakes
+
+    - The output drive second instead of third: the job drive moves to `/dev/vdc`.
+    - One `out.ext4` shared by all runs.
+    - Reading the image while the microVM still runs.
+
+    ### Check your work
+
+    Run the report job twice into two directories: each holds only its own run's files.
+  scenario: |
+    Jobs now produce files. Change **`/lab/fc/sandbox.sh`** so that it takes a second
+    argument, **`sandbox.sh JOBDIR OUTDIR`**, and:
+
+    - gives every job a **new, empty**, writable ext4 drive of **32 MiB** as its
+      **third** drive (`/dev/vdc` in the guest; the jobs mount it themselves);
+    - after the microVM has ended, copies **everything the job left on it** into
+      `OUTDIR` (created if needed), subdirectories included, without `lost+found`;
+    - still prints the job's output and exits with its exit code.
+
+    The VM description is **`/lab/fc/vm.json`**; keep the root and the job drives
+    read-only. A sample job is in **`/lab/fc/jobs/report`**.
+  hints:
+    - "In `sandbox.sh`: `truncate -s 32M \"$run/out.ext4\" && mkfs.ext4 -q \"$run/out.ext4\"`; in `vm.json`: a third drive `out.ext4`, `is_read_only: false`."
+    - "After Firecracker has exited: `mkdir -p \"$out\" && debugfs -R \"rdump / $out\" \"$run/out.ext4\" 2>/dev/null; rm -rf \"$out/lost+found\"`."
+  solution: |
+    In `/lab/fc/vm.json`, a third drive:
+    ```json
+    {"drive_id": "out", "path_on_host": "out.ext4", "is_root_device": false, "is_read_only": false}
+    ```
+    In `/lab/fc/sandbox.sh`:
+    ```bash
+    out=${2:?usage: sandbox.sh JOBDIR OUTDIR}
+    out=$(mkdir -p "$out" && cd "$out" && pwd)
+    ...
+    truncate -s 32M "$run/out.ext4" && mkfs.ext4 -q "$run/out.ext4" || exit 125
+    ...  # after firecracker has exited:
+    debugfs -R "rdump / $out" "$run/out.ext4" >/dev/null 2>&1
+    rm -rf "$out/lost+found"
+    ```
+  setup: |
+    fc_ready || exit 1
+    lab_file /lab/fc/sandbox.sh 0755 <<'SH'
+    #!/bin/bash
+    # sandbox.sh JOBDIR -> run JOBDIR/run.sh in a fresh microVM described by vm.json (next to this
+    # script), print its output and exit with its exit code.
+    set -u
+    job=${1:?usage: sandbox.sh JOBDIR}
+    here=$(cd "$(dirname "$0")" && pwd)
+    run=$(mktemp -d /tmp/sandbox.XXXXXX)
+    trap 'rm -rf "$run"' EXIT
+    truncate -s 16M "$run/job.ext4"
+    mkfs.ext4 -q -d "$job" "$run/job.ext4" || exit 125
+    cd "$run"
+    timeout -k 5 60 /opt/fc/firecracker --no-api --config-file "$here/vm.json" --level Error </dev/null 2>&1 | tr -d '\r' >console.log
+    sed -n '/^=== kl-job start/,/^=== kl-job exit/{/^=== kl-job/d;p}' console.log
+    rc=$(sed -n 's/^=== kl-job exit \([0-9]*\).*/\1/p' console.log)
+    if [ -z "$rc" ]; then
+      echo "sandbox: the microVM didn't run the job; the end of its console:" >&2
+      tail -15 console.log >&2
+      exit 125
+    fi
+    exit "$rc"
+    SH
+    lab_file /lab/fc/vm.json <<'JSON'
+    {
+      "boot-source": {
+        "kernel_image_path": "/opt/fc/vmlinux",
+        "boot_args": "console=ttyS0 reboot=k panic=1 quiet init=/sbin/kl-init"
+      },
+      "drives": [
+        {"drive_id": "rootfs", "path_on_host": "/opt/fc/rootfs.ext4", "is_root_device": true, "is_read_only": true},
+        {"drive_id": "job", "path_on_host": "job.ext4", "is_root_device": false, "is_read_only": true}
+      ],
+      "machine-config": {"vcpu_count": 1, "mem_size_mib": 128}
+    }
+    JSON
+    lab_file /lab/fc/jobs/report/run.sh <<'SH'
+    mkdir -p /tmp/out && mount /dev/vdc /tmp/out || { echo "no output drive on /dev/vdc"; exit 2; }
+    mkdir -p /tmp/out/charts
+    echo "day,total" > /tmp/out/report.csv
+    for d in 1 2 3; do echo "$d,$((d * 17))" >> /tmp/out/report.csv; done
+    echo "<svg/>" > /tmp/out/charts/totals.svg
+    umount /tmp/out && echo "report written"
+    SH
+  check: |
+    pkill -x firecracker
+    info=$(fc_jobdir info <<'J'
+    echo "ro=$(touch /etc/x 2>/dev/null && echo no || echo yes)"
+    echo "jobro=$(touch /job/x 2>/dev/null && echo no || echo yes)"
+    exit 3
+    J
+    )
+    w1=$(fc_jobdir w1 <<'J'
+    mkdir -p /tmp/o && mount /dev/vdc /tmp/o || exit 2
+    echo "secret of job one" > /tmp/o/one.txt; mkdir -p /tmp/o/deep/er; echo x > /tmp/o/deep/er/f.txt
+    umount /tmp/o; echo done
+    J
+    )
+    w2=$(fc_jobdir w2 <<'J'
+    mkdir -p /tmp/o && mount /dev/vdc /tmp/o || exit 2
+    echo "seen: $(ls /tmp/o | grep -v lost+found | xargs)"
+    df -m /tmp/o | awk 'NR == 2 {print "size_mb=" $2}'
+    echo two > /tmp/o/two.txt; umount /tmp/o
+    J
+    )
+    o=/tmp/kl-fc/out; rm -rf $o /tmp/kl-fc/out2; mkdir -p /tmp/kl-fc; chmod 1777 /tmp/kl-fc
+    fc_run -- /lab/fc/sandbox.sh "$info" /tmp/kl-fc/out0; rc=$?
+    check "a job's output and exit code still come back (exit $rc)" '[ $rc = 3 ] && grep -qx ro=yes <<<"$FC_OUT" && grep -qx jobro=yes <<<"$FC_OUT"'
+    fc_run -- /lab/fc/sandbox.sh "$w1" $o; rc=$?
+    check "a job writes to /dev/vdc (exit $rc)" '[ $rc = 0 ] && grep -qx done <<<"$FC_OUT"'
+    check "its files end up in OUTDIR, subdirectories too" '[ "$(cat $o/one.txt 2>/dev/null)" = "secret of job one" ] && [ "$(cat $o/deep/er/f.txt 2>/dev/null)" = x ]'
+    check "without lost+found" '[ ! -e $o/lost+found ]'
+    fc_run -- /lab/fc/sandbox.sh "$w2" /tmp/kl-fc/out2
+    check "the next job gets an empty drive (it saw: $(sed -n 's/^seen: //p' <<<"$FC_OUT"))" 'grep -qx "seen: " <<<"$FC_OUT"'
+    check "of 32 MiB" '[ "$(sed -n "s/^size_mb=//p" <<<"$FC_OUT")" -ge 25 ] && [ "$(sed -n "s/^size_mb=//p" <<<"$FC_OUT")" -le 32 ]'
+    check "and only its own files come out" '[ -f /tmp/kl-fc/out2/two.txt ] && [ ! -e /tmp/kl-fc/out2/one.txt ]'
+    rm -rf /tmp/kl-fc/out*
+    pkill -x firecracker
+  solve: |
+    jq '.drives += [{"drive_id": "out", "path_on_host": "out.ext4", "is_root_device": false, "is_read_only": false}]' /lab/fc/vm.json > /tmp/kl-vm.json && mv /tmp/kl-vm.json /lab/fc/vm.json
+    cat > /lab/fc/sandbox.sh <<'SH'
+    #!/bin/bash
+    # sandbox.sh JOBDIR OUTDIR -> run JOBDIR/run.sh in a fresh microVM described by vm.json (next to
+    # this script), print its output, copy what the job wrote to its output drive (/dev/vdc) into
+    # OUTDIR and exit with the job's exit code.
+    set -u
+    job=${1:?usage: sandbox.sh JOBDIR OUTDIR}
+    out=${2:?usage: sandbox.sh JOBDIR OUTDIR}
+    out=$(mkdir -p "$out" && cd "$out" && pwd) || exit 125
+    here=$(cd "$(dirname "$0")" && pwd)
+    run=$(mktemp -d /tmp/sandbox.XXXXXX)
+    trap 'rm -rf "$run"' EXIT
+    truncate -s 16M "$run/job.ext4"
+    mkfs.ext4 -q -d "$job" "$run/job.ext4" || exit 125
+    truncate -s 32M "$run/out.ext4" && mkfs.ext4 -q "$run/out.ext4" || exit 125
+    cd "$run"
+    timeout -k 5 60 /opt/fc/firecracker --no-api --config-file "$here/vm.json" --level Error </dev/null 2>&1 | tr -d '\r' >console.log
+    debugfs -R "rdump / $out" "$run/out.ext4" >/dev/null 2>&1
+    rm -rf "$out/lost+found"
+    sed -n '/^=== kl-job start/,/^=== kl-job exit/{/^=== kl-job/d;p}' console.log
+    rc=$(sed -n 's/^=== kl-job exit \([0-9]*\).*/\1/p' console.log)
+    if [ -z "$rc" ]; then
+      echo "sandbox: the microVM didn't run the job; the end of its console:" >&2
+      tail -15 console.log >&2
+      exit 125
+    fi
+    exit "$rc"
+    SH
+
 # ===== Intermediate =====
 
 - id: sec-132
@@ -395,6 +995,723 @@ exercises:
     exit "$rc"
     SH
     rm -rf /lab/fc/state
+
+- id: sec-155
+  title: Drive Firecracker through its API
+  difficulty: 3
+  kind: build
+  tags: [firecracker, api, unix-socket, curl]
+  tutorial: |
+    **What you're learning.** Firecracker's REST API on a Unix socket: configuring and starting a microVM call by call, the way orchestrators (and `firectl`, Kata, Lambda's control plane) do it.
+
+    ### The idea
+
+    `--config-file` is a shortcut. The real interface is an HTTP API on a **Unix socket**:
+
+    ```bash
+    firecracker --api-sock "$run/api.sock" &       # waits for instructions
+    api() { curl -sf --unix-socket "$run/api.sock" -X PUT "http://localhost/$1" \
+              -H 'Content-Type: application/json' -d "$2"; }
+    api boot-source '{"kernel_image_path": "/opt/fc/vmlinux", "boot_args": "console=ttyS0 reboot=k panic=1 quiet init=/sbin/kl-init"}'
+    api drives/rootfs '{"drive_id": "rootfs", "path_on_host": "/opt/fc/rootfs.ext4", "is_root_device": true, "is_read_only": true}'
+    api drives/job '{"drive_id": "job", "path_on_host": "'"$run"'/job.ext4", "is_root_device": false, "is_read_only": true}'
+    api machine-config '{"vcpu_count": 1, "mem_size_mib": 128}'
+    api actions '{"action_type": "InstanceStart"}'
+    ```
+
+    | Endpoint | Body is the same as this part of a config file |
+    |---|---|
+    | `PUT /boot-source` | `boot-source` |
+    | `PUT /drives/ID` | one entry of `drives` (ID = its `drive_id`) |
+    | `PUT /machine-config` | `machine-config` |
+    | `PUT /actions` `{"action_type": "InstanceStart"}` | (starts the VM) |
+    | `GET /` | the instance's state |
+
+    A successful `PUT` answers **204** with no body; an error answers 400 with `{"fault_message": ...}`: `curl -f` turns that into a non-zero exit, and printing the body tells you why.
+
+    The socket must exist before the first call: wait for it (`while [ ! -S "$sock" ]; do sleep 0.05; done`). Firecracker exits when the guest powers off, so `wait $pid` waits for the job. It doesn't remove the socket file when it exits: do that yourself.
+
+    ### Commands you'll use
+
+    ```bash
+    curl -s --unix-socket "$sock" http://localhost/ ; echo
+    curl -s --unix-socket "$sock" http://localhost/vm/config | jq .
+    ```
+
+    ### Common mistakes
+
+    - Calling the API before the socket exists: `Couldn't connect to server`.
+    - Relative drive paths: they are relative to Firecracker's working directory, as with config files.
+    - Forgetting `InstanceStart`: Firecracker waits forever.
+
+    ### Check your work
+
+    Run the hello job, and while a slow job runs, `ps -o args= -C firecracker` shows `--api-sock` and no `--config-file`.
+  scenario: |
+    The orchestrator team wants to configure microVMs through Firecracker's API instead of
+    config files. Write **`/lab/fc/api-run.sh JOBDIR`** that runs `JOBDIR/run.sh` in a
+    fresh microVM, prints its output and exits with its exit code, like **`/lab/fc/sandbox.sh`** (there for
+    reference), but:
+
+    - starts `/opt/fc/firecracker` with **`--api-sock`** only (no `--config-file`, no
+      `--no-api`), and sets up the microVM with **API calls**: the kit's kernel with
+      `/sbin/kl-init`, the root `/opt/fc/rootfs.ext4` **read-only**, the job drive
+      read-only, **1 vCPU, 128 MiB**, no network;
+    - leaves **no socket file** and no `firecracker` process behind.
+
+    A sample job is in `/lab/fc/jobs/hello`.
+  hints:
+    - "Start `firecracker --api-sock \"$run/api.sock\" </dev/null >\"$run/console.log\" 2>&1 &`, wait until the socket exists, then `curl --unix-socket ... -X PUT http://localhost/boot-source -d '{...}'`, `drives/rootfs`, `drives/job`, `machine-config`, `actions`."
+    - "Firecracker exits when the guest powers off: `wait $pid`, then read the console log like `sandbox.sh` does, and remove the run directory (socket included)."
+  solution: |
+    ```bash
+    #!/bin/bash
+    set -u
+    job=${1:?usage: api-run.sh JOBDIR}
+    run=$(mktemp -d /tmp/api-run.XXXXXX)
+    trap 'kill $fc 2>/dev/null; rm -rf "$run"' EXIT
+    truncate -s 16M "$run/job.ext4"
+    mkfs.ext4 -q -d "$job" "$run/job.ext4" || exit 125
+    sock=$run/api.sock
+    /opt/fc/firecracker --api-sock "$sock" --level Error </dev/null 2>&1 | tr -d '\r' >"$run/console.log" &
+    fc=$(jobs -p)
+    for _ in $(seq 100); do [ -S "$sock" ] && break; sleep 0.05; done
+    api() { curl -sf --unix-socket "$sock" -X PUT "http://localhost/$1" -H 'Content-Type: application/json' -d "$2" || { echo "api $1 failed" >&2; exit 125; }; }
+    api boot-source '{"kernel_image_path": "/opt/fc/vmlinux", "boot_args": "console=ttyS0 reboot=k panic=1 quiet init=/sbin/kl-init"}'
+    api drives/rootfs '{"drive_id": "rootfs", "path_on_host": "/opt/fc/rootfs.ext4", "is_root_device": true, "is_read_only": true}'
+    api drives/job "{\"drive_id\": \"job\", \"path_on_host\": \"$run/job.ext4\", \"is_root_device\": false, \"is_read_only\": true}"
+    api machine-config '{"vcpu_count": 1, "mem_size_mib": 128}'
+    api actions '{"action_type": "InstanceStart"}'
+    wait
+    sed -n '/^=== kl-job start/,/^=== kl-job exit/{/^=== kl-job/d;p}' "$run/console.log"
+    rc=$(sed -n 's/^=== kl-job exit \([0-9]*\).*/\1/p' "$run/console.log")
+    [ -n "$rc" ] || { tail -15 "$run/console.log" >&2; exit 125; }
+    exit "$rc"
+    ```
+  setup: |
+    fc_ready || exit 1
+    lab_file /lab/fc/sandbox.sh 0755 <<'SH'
+    #!/bin/bash
+    # sandbox.sh JOBDIR -> run JOBDIR/run.sh in a fresh Firecracker microVM, print its output and exit
+    # with its exit code. JOBDIR becomes the second drive (mounted on /job in the guest).
+    set -u
+    job=${1:?usage: sandbox.sh JOBDIR}
+    run=$(mktemp -d /tmp/sandbox.XXXXXX)
+    trap 'rm -rf "$run"' EXIT
+    truncate -s 16M "$run/job.ext4"
+    mkfs.ext4 -q -d "$job" "$run/job.ext4" || exit 125
+    cat >"$run/vm.json" <<JSON
+    {
+      "boot-source": {
+        "kernel_image_path": "/opt/fc/vmlinux",
+        "boot_args": "console=ttyS0 reboot=k panic=1 quiet init=/sbin/kl-init"
+      },
+      "drives": [
+        {"drive_id": "rootfs", "path_on_host": "/opt/fc/rootfs.ext4", "is_root_device": true, "is_read_only": true},
+        {"drive_id": "job", "path_on_host": "$run/job.ext4", "is_root_device": false, "is_read_only": true}
+      ],
+      "machine-config": {"vcpu_count": 1, "mem_size_mib": 128}
+    }
+    JSON
+    cd "$run"
+    timeout -k 5 60 /opt/fc/firecracker --no-api --config-file vm.json --level Error </dev/null 2>&1 | tr -d '\r' >console.log
+    sed -n '/^=== kl-job start/,/^=== kl-job exit/{/^=== kl-job/d;p}' console.log
+    rc=$(sed -n 's/^=== kl-job exit \([0-9]*\).*/\1/p' console.log)
+    if [ -z "$rc" ]; then
+      echo "sandbox: the microVM didn't run the job; the end of its console:" >&2
+      tail -15 console.log >&2
+      exit 125
+    fi
+    exit "$rc"
+    SH
+    lab_file /lab/fc/jobs/hello/run.sh <<'SH'
+    echo "hello from $(uname -n), kernel $(uname -r), $(nproc) CPU"
+    SH
+  check: |
+    pkill -x firecracker
+    check "/lab/fc/api-run.sh is executable" '[ -x /lab/fc/api-run.sh ]'
+    info=$(fc_jobdir info <<'J'
+    echo "kernel=$(uname -r)"
+    echo "cpus=$(nproc)"
+    echo "mem=$(awk '/MemTotal/ {print $2}' /proc/meminfo)"
+    echo "write=$(touch /etc/x 2>/dev/null && echo yes || echo no)"
+    echo "jobwrite=$(touch /job/x 2>/dev/null && echo yes || echo no)"
+    echo "links=$(ls /sys/class/net | tr '\n' ' ')"
+    exit 3
+    J
+    )
+    slow=$(fc_jobdir slow <<'J'
+    echo working; sleep 6; echo done
+    J
+    )
+    fc_run -- /lab/fc/api-run.sh "$info"; rc=$?
+    get() { sed -n "s/^$1=//p" <<<"$FC_OUT" | head -1; }
+    check "a job runs under the guest kernel, exit code back (exit $rc)" '[ $rc = 3 ] && [ "$(get kernel)" = 6.1.155+ ]'
+    check_eq "1 vCPU" "$(get cpus)" 1
+    check "128 MiB (MemTotal $(get mem) kB)" '[ "$(get mem)" -gt 90000 ] && [ "$(get mem)" -le 131072 ]'
+    check_eq "read-only root and job drive, no network" "$(get write) $(get jobwrite) $(get links)" "no no lo "
+    (fc_run -- /lab/fc/api-run.sh "$slow"; echo "rc=$?"; echo "$FC_OUT") > $KL_STATE/fc-slow.out 2>&1 &
+    bg=$!
+    eventually 20 'pgrep -x firecracker' >/dev/null; sleep 1
+    args=$(ps -o args= -C firecracker | head -1)
+    sock=$(sed -n 's/.*--api-sock[ =]\([^ ]*\).*/\1/p' <<<"$args")
+    check "firecracker runs with --api-sock and no config file ($args)" '[ -n "$sock" ] && ! grep -qE -- "--config-file|--no-api" <<<"$args"'
+    check "the API answers on that socket" 'sock_abs=$(cd /proc/$(pgrep -x firecracker | head -1)/cwd 2>/dev/null && realpath -m "$sock"); curl -sf --unix-socket "$sock_abs" http://localhost/ | grep -q "\"state\""'
+    wait $bg
+    check "the slow job finishes with its output" 'grep -qx rc=0 $KL_STATE/fc-slow.out && grep -qx done $KL_STATE/fc-slow.out'
+    check "no socket file is left behind" 'abs=$(realpath -m "$sock" 2>/dev/null); [ -n "$sock" ] && ! find /tmp /lab/fc -name "$(basename "$sock")" -type s 2>/dev/null | grep -q .'
+    check "no firecracker process is left" '! pgrep -x firecracker'
+    pkill -x firecracker
+  solve: |
+    cat > /lab/fc/api-run.sh <<'SH'
+    #!/bin/bash
+    # api-run.sh JOBDIR -> run JOBDIR/run.sh in a fresh Firecracker microVM configured through its
+    # API socket, print its output and exit with its exit code.
+    set -u
+    job=${1:?usage: api-run.sh JOBDIR}
+    run=$(mktemp -d /tmp/api-run.XXXXXX)
+    fc=
+    trap '[ -n "$fc" ] && kill $fc 2>/dev/null; rm -rf "$run"' EXIT
+    truncate -s 16M "$run/job.ext4"
+    mkfs.ext4 -q -d "$job" "$run/job.ext4" || exit 125
+    sock=$run/api.sock
+    /opt/fc/firecracker --api-sock "$sock" --level Error </dev/null >"$run/console.log" 2>&1 &
+    fc=$!
+    for _ in $(seq 100); do [ -S "$sock" ] && break; sleep 0.05; done
+    api() {
+      curl -sf --unix-socket "$sock" -X PUT "http://localhost/$1" -H 'Content-Type: application/json' -d "$2" >/dev/null ||
+        { echo "api-run: PUT /$1 failed" >&2; exit 125; }
+    }
+    api boot-source '{"kernel_image_path": "/opt/fc/vmlinux", "boot_args": "console=ttyS0 reboot=k panic=1 quiet init=/sbin/kl-init"}'
+    api drives/rootfs '{"drive_id": "rootfs", "path_on_host": "/opt/fc/rootfs.ext4", "is_root_device": true, "is_read_only": true}'
+    api drives/job "{\"drive_id\": \"job\", \"path_on_host\": \"$run/job.ext4\", \"is_root_device\": false, \"is_read_only\": true}"
+    api machine-config '{"vcpu_count": 1, "mem_size_mib": 128}'
+    api actions '{"action_type": "InstanceStart"}'
+    wait $fc; fc=
+    tr -d '\r' <"$run/console.log" >"$run/c" && mv "$run/c" "$run/console.log"
+    sed -n '/^=== kl-job start/,/^=== kl-job exit/{/^=== kl-job/d;p}' "$run/console.log"
+    rc=$(sed -n 's/^=== kl-job exit \([0-9]*\).*/\1/p' "$run/console.log")
+    if [ -z "$rc" ]; then
+      echo "api-run: the microVM didn't run the job; the end of its console:" >&2
+      tail -15 "$run/console.log" >&2
+      exit 125
+    fi
+    exit "$rc"
+    SH
+    chmod +x /lab/fc/api-run.sh
+
+- id: sec-156
+  title: Throttle a job's disk, and prove it
+  difficulty: 3
+  kind: fix
+  tags: [firecracker, rate-limiter, metrics, noisy-neighbour]
+  tutorial: |
+    **What you're learning.** Firecracker's **rate limiters**, which stop one microVM from eating a shared disk's bandwidth, and its **metrics**, which show what each microVM actually did.
+
+    ### Rate limiters
+
+    Each drive (and network interface) can have a `rate_limiter` with two **token buckets**:
+
+    ```json
+    {"drive_id": "job", "path_on_host": "job.ext4", "is_root_device": false, "is_read_only": true,
+     "rate_limiter": {
+       "bandwidth": {"size": 4194304, "refill_time": 1000},
+       "ops":       {"size": 1000,    "refill_time": 1000}
+     }}
+    ```
+
+    | Field | Meaning |
+    |---|---|
+    | `bandwidth.size` | bytes in the bucket: with `refill_time` 1000 ms, **4 MiB per second** |
+    | `ops.size` | I/O requests per `refill_time` |
+    | `one_time_burst` (optional) | extra tokens at start, used once |
+
+    When the bucket is empty, the guest's requests wait: the job slows down, it doesn't fail.
+
+    ### Metrics
+
+    With a `metrics` section, Firecracker writes counters as **one JSON object per line** to a file (or FIFO) it opens at start, and again when it exits:
+
+    ```json
+    "metrics": {"metrics_path": "metrics.json"}
+    ```
+
+    The block device counters are under `block_<drive_id>`:
+
+    ```bash
+    tail -1 metrics.json | jq '.block_job | {read_bytes, read_count, rate_limiter_event_count}'
+    ```
+
+    `rate_limiter_event_count` > 0 means the limiter held the guest back. Firecracker won't create the metrics file: create it (`touch`) before starting.
+
+    ### Commands you'll use
+
+    ```bash
+    SANDBOX_METRICS=/tmp/m.json /lab/fc/sandbox.sh /lab/fc/jobs/scan
+    jq -c '.block_job' /tmp/m.json | tail -1
+    ```
+
+    ### Common mistakes
+
+    - `size` in MB: it's **bytes** (and ops are requests, not bytes).
+    - `refill_time` in seconds: it's milliseconds.
+    - Limiting the root drive instead of the job drive: the job reads its data from `/job`.
+
+    ### Check your work
+
+    The scan job reports about 4 MB/s, and the metrics show the bytes it read and a non-zero `rate_limiter_event_count`.
+  scenario: |
+    One customer's job reads its whole 50 MB input as fast as it can, and the other
+    microVMs on the host crawl. Change **`/lab/fc/sandbox.sh`** (it writes each run's VM
+    description itself) so that:
+
+    - every job's **job drive** is limited to **4 MiB/s** (4194304 bytes per 1000 ms),
+      with no burst;
+    - when **`SANDBOX_METRICS`** is set, Firecracker's metrics for the run end up in that
+      file (its last line is the final state);
+    - everything else stays: the job's output and exit code, 1 vCPU, 128 MiB, read-only
+      drives.
+
+    A sample job is in **`/lab/fc/jobs/scan`**.
+  hints:
+    - "Add `\"rate_limiter\": {\"bandwidth\": {\"size\": 4194304, \"refill_time\": 1000}}` to the job drive in the heredoc."
+    - "Add `\"metrics\": {\"metrics_path\": \"metrics.json\"}`, `touch \"$run/metrics.json\"` before starting Firecracker, and copy it to `$SANDBOX_METRICS` after it exits."
+  solution: |
+    In `sandbox.sh`, the job drive and a metrics section in the heredoc:
+    ```json
+    {"drive_id": "job", "path_on_host": "$run/job.ext4", "is_root_device": false, "is_read_only": true,
+     "rate_limiter": {"bandwidth": {"size": 4194304, "refill_time": 1000}}}
+    ...
+    "metrics": {"metrics_path": "$run/metrics.json"}
+    ```
+    and around the Firecracker call:
+    ```bash
+    touch "$run/metrics.json"
+    timeout ... /opt/fc/firecracker ...
+    [ -n "${SANDBOX_METRICS:-}" ] && cp "$run/metrics.json" "$SANDBOX_METRICS"
+    ```
+  setup: |
+    fc_ready || exit 1
+    lab_file /lab/fc/sandbox.sh 0755 <<'SH'
+    #!/bin/bash
+    # sandbox.sh JOBDIR -> run JOBDIR/run.sh in a fresh Firecracker microVM, print its output and exit
+    # with its exit code. JOBDIR becomes the second drive (mounted on /job in the guest).
+    set -u
+    job=${1:?usage: sandbox.sh JOBDIR}
+    run=$(mktemp -d /tmp/sandbox.XXXXXX)
+    trap 'rm -rf "$run"' EXIT
+    truncate -s 96M "$run/job.ext4"
+    mkfs.ext4 -q -d "$job" "$run/job.ext4" || exit 125
+    cat >"$run/vm.json" <<JSON
+    {
+      "boot-source": {
+        "kernel_image_path": "/opt/fc/vmlinux",
+        "boot_args": "console=ttyS0 reboot=k panic=1 quiet init=/sbin/kl-init"
+      },
+      "drives": [
+        {"drive_id": "rootfs", "path_on_host": "/opt/fc/rootfs.ext4", "is_root_device": true, "is_read_only": true},
+        {"drive_id": "job", "path_on_host": "$run/job.ext4", "is_root_device": false, "is_read_only": true}
+      ],
+      "machine-config": {"vcpu_count": 1, "mem_size_mib": 128}
+    }
+    JSON
+    cd "$run"
+    timeout -k 5 120 /opt/fc/firecracker --no-api --config-file vm.json --level Error </dev/null 2>&1 | tr -d '\r' >console.log
+    sed -n '/^=== kl-job start/,/^=== kl-job exit/{/^=== kl-job/d;p}' console.log
+    rc=$(sed -n 's/^=== kl-job exit \([0-9]*\).*/\1/p' console.log)
+    if [ -z "$rc" ]; then
+      echo "sandbox: the microVM didn't run the job; the end of its console:" >&2
+      tail -15 console.log >&2
+      exit 125
+    fi
+    exit "$rc"
+    SH
+    mkdir -p /lab/fc/jobs/scan
+    head -c 50000000 /dev/urandom > /lab/fc/jobs/scan/input.bin
+    lab_file /lab/fc/jobs/scan/run.sh <<'SH'
+    echo "scanning $(du -m /job/input.bin | cut -f1) MB..."
+    dd if=/job/input.bin of=/dev/null bs=1M 2>&1 | tail -1
+    SH
+    chown -R "$(lab_user):" /lab/fc
+  check: |
+    pkill -x firecracker
+    info=$(fc_jobdir info <<'J'
+    echo "cpus=$(nproc) mem=$(awk '/MemTotal/ {print $2}' /proc/meminfo) write=$(touch /etc/x /job/x 2>/dev/null && echo yes || echo no)"
+    exit 3
+    J
+    )
+    read12=$(fc_jobdir read12 <<'J'
+    s=$(date +%s); dd if=/job/data.bin of=/dev/null bs=1M 2>/dev/null; e=$(date +%s)
+    echo "seconds=$((e - s))"
+    J
+    )
+    head -c 20000000 /dev/urandom > "$read12/data.bin"; chmod a+r "$read12/data.bin"
+    fc_run -- /lab/fc/sandbox.sh "$info"; rc=$?
+    check "a job's output and exit code still come back (exit $rc)" '[ $rc = 3 ] && grep -q "^cpus=1 " <<<"$FC_OUT"'
+    check "1 vCPU, 128 MiB, read-only drives" 'grep -qE "^cpus=1 mem=1[0-3][0-9]{4} write=no$" <<<"$FC_OUT"'
+    mf=/tmp/kl-metrics-$RANDOM.json; rm -f $mf
+    fc_run SANDBOX_METRICS=$mf -- /lab/fc/sandbox.sh "$read12"
+    s=$(sed -n 's/^seconds=//p' <<<"$FC_OUT")
+    check "reading 20 MB from /job takes about 4 s at 4 MiB/s (took ${s:-?} s)" '[ -n "$s" ] && [ "$s" -ge 3 ] && [ "$s" -le 8 ]'
+    m=$(tail -1 $mf 2>/dev/null)
+    check "SANDBOX_METRICS holds Firecracker's metrics" 'jq -e .block_job <<<"$m" >/dev/null 2>&1'
+    check "... showing the 20 MB read from the job drive" '[ "$(jq ".block_job.read_bytes" <<<"$m" 2>/dev/null)" -ge 20000000 ]'
+    check "... and the rate limiter at work" '[ "$(jq ".block_job.rate_limiter_event_count" <<<"$m" 2>/dev/null)" -gt 0 ]'
+    rm -f $mf
+    pkill -x firecracker
+  solve: |
+    python3 - <<'EOF'
+    p = "/lab/fc/sandbox.sh"
+    s = open(p).read()
+    s = s.replace('"is_root_device": false, "is_read_only": true}',
+                  '"is_root_device": false, "is_read_only": true,\n     "rate_limiter": {"bandwidth": {"size": 4194304, "refill_time": 1000}}}')
+    s = s.replace('"machine-config": {"vcpu_count": 1, "mem_size_mib": 128}\n',
+                  '"machine-config": {"vcpu_count": 1, "mem_size_mib": 128},\n  "metrics": {"metrics_path": "$run/metrics.json"}\n')
+    s = s.replace('cd "$run"\n', 'cd "$run"\ntouch metrics.json\n')
+    s = s.replace("| tr -d '\\r' >console.log\n",
+                  "| tr -d '\\r' >console.log\n[ -n \"${SANDBOX_METRICS:-}\" ] && cp metrics.json \"$SANDBOX_METRICS\"\n")
+    open(p, "w").write(s)
+    EOF
+
+- id: sec-157
+  title: Job parameters through the metadata service
+  difficulty: 3
+  kind: fix
+  tags: [firecracker, mmds, metadata, secrets, imdsv2]
+  tutorial: |
+    **What you're learning.** Firecracker's **MMDS** (microVM metadata service): passing per-run data such as tokens to a guest over HTTP, the way EC2's instance metadata works, instead of writing it into disk images.
+
+    ### The idea
+
+    Firecracker can answer HTTP requests the guest sends to **169.254.169.254** on a network interface, without any host network: the packets never leave Firecracker. You need:
+
+    1. A network interface (`network-interfaces`, backed by a host **tap** device; here `kltap0`, which belongs to the lab user and has no address on the host, so the guest reaches nothing else).
+    2. `mmds-config` naming that interface, **version V2**.
+    3. The data: `--metadata FILE` (JSON) when starting without the API.
+
+    ```json
+    "network-interfaces": [{"iface_id": "eth0", "host_dev_name": "kltap0"}],
+    "mmds-config": {"version": "V2", "network_interfaces": ["eth0"]}
+    ```
+
+    **V2** works like EC2's IMDSv2: the guest first asks for a **session token** with a `PUT`, then sends it with every `GET`. A plain `GET` gets **401**. It blocks the classic attack where a server-side request forgery bug in a guest application is tricked into reading the metadata.
+
+    ```bash
+    # in the guest (the jobs here already do this)
+    t=$(curl -s -X PUT http://169.254.169.254/latest/api/token -H 'X-metadata-token-ttl-seconds: 60')
+    curl -s -H "X-metadata-token: $t" http://169.254.169.254/job/name
+    ```
+
+    ### Commands you'll use
+
+    ```bash
+    ip -d link show kltap0
+    /lab/fc/sandbox.sh /lab/fc/jobs/report /lab/fc/params/report.json
+    ```
+
+    ### Common mistakes
+
+    - `"version": "V1"`: tokenless reads work, from any code in the guest that can make an HTTP request.
+    - Still copying the parameters onto the job drive "as a fallback".
+    - `--metadata` with a relative path after `cd`.
+
+    ### Check your work
+
+    The report job prints its name and token, and `/job` in the guest no longer holds `params.json`.
+  scenario: |
+    **`/lab/fc/sandbox.sh JOBDIR PARAMS`** runs a job and gives it the parameters in the
+    JSON file PARAMS, among them a **short-lived access token**. Today it copies the file
+    onto the job drive as `/job/params.json`, so the token ends up in every disk image the
+    service keeps for debugging.
+
+    Change `sandbox.sh` so that the parameters reach the guest **only through Firecracker's
+    metadata service**:
+
+    - the guest gets one network interface, backed by the existing tap device
+      **`kltap0`**, with **MMDS V2** on it and PARAMS as the metadata;
+    - PARAMS is **not** put on the job drive;
+    - everything else stays: output, exit code, read-only drives, 1 vCPU, 128 MiB.
+
+    The jobs read their parameters with a token from `http://169.254.169.254/`; try
+    `/lab/fc/jobs/report` with `/lab/fc/params/report.json`.
+  hints:
+    - "In the heredoc: `\"network-interfaces\": [{\"iface_id\": \"eth0\", \"host_dev_name\": \"kltap0\"}]` and `\"mmds-config\": {\"version\": \"V2\", \"network_interfaces\": [\"eth0\"]}`."
+    - "Start Firecracker with `--metadata \"$params\"` (an absolute path), and drop the `cp` of PARAMS into the job directory copy."
+  solution: |
+    In `sandbox.sh`: no copy of PARAMS into the job drive, the interface and MMDS in the VM
+    description, and `--metadata` on the command line:
+    ```bash
+    params=$(realpath "$2")
+    ...
+      "network-interfaces": [{"iface_id": "eth0", "host_dev_name": "kltap0"}],
+      "mmds-config": {"version": "V2", "network_interfaces": ["eth0"]}
+    ...
+    /opt/fc/firecracker --no-api --config-file vm.json --metadata "$params" --level Error ...
+    ```
+  setup: |
+    fc_ready || exit 1
+    ip link del kltap0 2>/dev/null
+    ip tuntap add kltap0 mode tap user "$(lab_user)" && ip link set kltap0 up
+    on_reset 'ip link del kltap0 2>/dev/null; true'
+    lab_file /lab/fc/sandbox.sh 0755 <<'SH'
+    #!/bin/bash
+    # sandbox.sh JOBDIR PARAMS -> run JOBDIR/run.sh in a fresh Firecracker microVM with the job's
+    # parameters (JSON), print its output and exit with its exit code.
+    set -u
+    job=${1:?usage: sandbox.sh JOBDIR PARAMS}
+    params=${2:?usage: sandbox.sh JOBDIR PARAMS}
+    run=$(mktemp -d /tmp/sandbox.XXXXXX)
+    trap 'rm -rf "$run"' EXIT
+    cp -r "$job" "$run/jobdir"
+    cp "$params" "$run/jobdir/params.json"          # the job reads /job/params.json
+    truncate -s 16M "$run/job.ext4"
+    mkfs.ext4 -q -d "$run/jobdir" "$run/job.ext4" || exit 125
+    cat >"$run/vm.json" <<JSON
+    {
+      "boot-source": {
+        "kernel_image_path": "/opt/fc/vmlinux",
+        "boot_args": "console=ttyS0 reboot=k panic=1 quiet init=/sbin/kl-init"
+      },
+      "drives": [
+        {"drive_id": "rootfs", "path_on_host": "/opt/fc/rootfs.ext4", "is_root_device": true, "is_read_only": true},
+        {"drive_id": "job", "path_on_host": "$run/job.ext4", "is_root_device": false, "is_read_only": true}
+      ],
+      "machine-config": {"vcpu_count": 1, "mem_size_mib": 128}
+    }
+    JSON
+    cd "$run"
+    timeout -k 5 60 /opt/fc/firecracker --no-api --config-file vm.json --level Error </dev/null 2>&1 | tr -d '\r' >console.log
+    sed -n '/^=== kl-job start/,/^=== kl-job exit/{/^=== kl-job/d;p}' console.log
+    rc=$(sed -n 's/^=== kl-job exit \([0-9]*\).*/\1/p' console.log)
+    if [ -z "$rc" ]; then
+      echo "sandbox: the microVM didn't run the job; the end of its console:" >&2
+      tail -15 console.log >&2
+      exit 125
+    fi
+    exit "$rc"
+    SH
+    lab_file /lab/fc/jobs/lib/mmds.sh <<'SH'
+    # mmds PATH -> GET a metadata path with an MMDS V2 session token (busybox has no curl)
+    mmds_up() {
+      ip link set eth0 up 2>/dev/null && ip addr add 169.254.0.2/16 dev eth0 2>/dev/null
+      ip route add 169.254.169.254 dev eth0 2>/dev/null; true
+    }
+    mmds_token() {
+      printf 'PUT /latest/api/token HTTP/1.1\r\nHost: 169.254.169.254\r\nX-metadata-token-ttl-seconds: 60\r\nConnection: close\r\n\r\n' |
+        nc -w 3 169.254.169.254 80 | tail -1
+    }
+    mmds() { wget -qO- -T 3 --header "X-metadata-token: $(mmds_token)" "http://169.254.169.254/$1"; }
+    SH
+    lab_file /lab/fc/jobs/report/run.sh <<'SH'
+    . /job/lib.sh 2>/dev/null || { echo "no /job/lib.sh"; exit 2; }
+    mmds_up
+    name=$(mmds job/name) || { echo "no parameters from the metadata service"; exit 2; }
+    echo "report '$name' for $(mmds job/customer), token ${#name} chars: $(mmds job/token | cut -c1-6)..."
+    SH
+    cp /lab/fc/jobs/lib/mmds.sh /lab/fc/jobs/report/lib.sh
+    lab_file /lab/fc/params/report.json <<EOF
+    {"job": {"name": "monthly-revenue", "customer": "acme", "token": "$(head -c 18 /dev/urandom | base64 | tr -d '/+=')"}}
+    EOF
+    chown -R "$(lab_user):" /lab/fc
+  check: |
+    pkill -x firecracker
+    tok=$(head -c 18 /dev/urandom | base64 | tr -d '/+=')
+    p=/tmp/kl-fc/params.json; mkdir -p /tmp/kl-fc
+    echo "{\"job\": {\"name\": \"kl-check\", \"token\": \"$tok\"}}" > $p; chmod 644 $p
+    probe=$(fc_jobdir probe <<'J'
+    . /job/lib.sh
+    mmds_up
+    echo "name=$(mmds job/name)"
+    echo "token=$(mmds job/token)"
+    echo "plain=$(wget -qO- -T 3 http://169.254.169.254/job/name 2>&1 | tr -d '\n')"
+    echo "ondrive=$(grep -rl "$(mmds job/token)" /job 2>/dev/null | xargs)"
+    echo "links=$(ls /sys/class/net | xargs) cpus=$(nproc) write=$(touch /etc/x /job/x 2>/dev/null && echo yes || echo no)"
+    exit 3
+    J
+    )
+    cp /lab/fc/jobs/lib/mmds.sh "$probe/lib.sh"; chmod -R a+rX /tmp/kl-fc
+    fc_run -- /lab/fc/sandbox.sh "$probe" "$p"; rc=$?
+    get() { sed -n "s/^$1=//p" <<<"$FC_OUT" | head -1; }
+    check "a job's output and exit code still come back (exit $rc)" '[ $rc = 3 ]'
+    check_eq "the job reads its parameters with a token" "$(get name) $(get token)" "kl-check $tok"
+    check "a request without a token is refused (MMDS V2)" 'grep -q 401 <<<"$(get plain)"'
+    check "the parameters aren't on the job drive" '[ -z "$(get ondrive)" ] && [ -n "$(get token)" ]'
+    check "one interface besides lo, 1 vCPU, read-only drives" 'grep -qx "eth0 lo cpus=1 write=no" <<<"$(get links)"'
+    rm -f $p
+    pkill -x firecracker
+  solve: |
+    python3 - <<'EOF'
+    p = "/lab/fc/sandbox.sh"
+    s = open(p).read()
+    s = s.replace('params=${2:?usage: sandbox.sh JOBDIR PARAMS}\n', 'params=$(realpath "${2:?usage: sandbox.sh JOBDIR PARAMS}")\n')
+    s = s.replace('cp "$params" "$run/jobdir/params.json"          # the job reads /job/params.json\n', '')
+    s = s.replace('"machine-config": {"vcpu_count": 1, "mem_size_mib": 128}\n',
+                  '"machine-config": {"vcpu_count": 1, "mem_size_mib": 128},\n'
+                  '  "network-interfaces": [{"iface_id": "eth0", "host_dev_name": "kltap0"}],\n'
+                  '  "mmds-config": {"version": "V2", "network_interfaces": ["eth0"]}\n')
+    s = s.replace('--config-file vm.json --level Error', '--config-file vm.json --metadata "$params" --level Error')
+    open(p, "w").write(s)
+    EOF
+
+- id: sec-158
+  title: The API socket anyone can use
+  difficulty: 3
+  kind: fix
+  tags: [firecracker, api, unix-socket, permissions, seccomp]
+  tutorial: |
+    **What you're learning.** Why a Firecracker API socket is as sensitive as the microVM itself, how to keep it private, and Firecracker's built-in **seccomp** filters.
+
+    ### The socket is the VM
+
+    Whoever can connect to the API socket controls the running microVM. Among other things they can:
+
+    - pause it and write a **snapshot of its memory** to a file (`PUT /snapshot/create`): every secret the job had in RAM;
+    - change rate limiters, or send keystrokes (`SendCtrlAltDel`).
+
+    Connecting to a Unix socket needs **write permission on the socket** and **search (x) permission on every directory** above it. A socket in `/tmp` created with `umask 000` is open to every local user. The robust fix is a private **directory**:
+
+    ```bash
+    run=$(mktemp -d)            # mode 0700: only you can enter it
+    firecracker --api-sock "$run/api.sock" ...
+    ```
+
+    ### Seccomp
+
+    Firecracker installs a **seccomp filter** on each of its threads (the API thread, the VMM, every vCPU): only the system calls that thread needs are allowed. A bug exploited from the guest then has very few calls to work with. `--no-seccomp` turns that off: never in production.
+
+    ```bash
+    for t in /proc/$(pgrep -x firecracker)/task/*; do
+      echo "$(cat $t/comm): $(awk '/^Seccomp:/ {print $2}' $t/status)"   # 2 = filter on
+    done
+    ```
+
+    ### Commands you'll use
+
+    ```bash
+    ps -o args= -C firecracker
+    ls -l /tmp/*.sock
+    sudo -u nobody curl -s --unix-socket SOCKET http://localhost/
+    ```
+
+    ### Common mistakes
+
+    - `chmod 600` on the socket **after** starting: there is a window, and Firecracker may recreate it. Use a private directory.
+    - Removing the API altogether: the operators need it.
+    - Leaving the socket behind when the job ends.
+
+    ### Check your work
+
+    While a job runs, `sudo -u nobody curl --unix-socket ...` fails, the same call as you works, and every Firecracker thread shows `Seccomp: 2`.
+  scenario: |
+    **`/lab/fc/service.sh JOBDIR`** runs jobs for a service that keeps each microVM's API
+    socket open, so operators can inspect a running job (they find the socket path in
+    `ps`). A review found that:
+
+    - the socket is created in `/tmp` with a fixed name and **any local user can connect
+      to it**, and it's left behind after the job;
+    - Firecracker runs with **`--no-seccomp`** "because it was easier to debug".
+
+    Fix `service.sh` so that, while a job runs, **only the lab user** can use its API
+    socket (still passed with `--api-sock`), the socket is **gone** when the job ends,
+    and every Firecracker thread runs with its **seccomp filter**. Output, exit code and
+    the microVM's settings stay as they are.
+  hints:
+    - "Put the socket in a fresh directory from `mktemp -d` (mode 0700), remove the directory when the job ends, and drop `umask 000`."
+    - "Delete `--no-seccomp`; check with `grep Seccomp /proc/$(pgrep -x firecracker)/task/*/status` while a job runs."
+  solution: |
+    ```bash
+    run=$(mktemp -d /tmp/service.XXXXXX)          # 0700
+    trap 'rm -rf "$run"' EXIT
+    ...
+    /opt/fc/firecracker --api-sock "$run/api.sock" --config-file vm.json --level Error ...
+    ```
+    without `umask 000`, without `--no-seccomp`, and without the fixed `/tmp/fc-*.sock`.
+  setup: |
+    fc_ready || exit 1
+    lab_file /lab/fc/service.sh 0755 <<'SH'
+    #!/bin/bash
+    # service.sh JOBDIR -> run JOBDIR/run.sh in a fresh Firecracker microVM, print its output and exit
+    # with its exit code. The microVM's API socket stays available while the job runs, so operators
+    # can inspect it (path: see "ps").
+    set -u
+    umask 000
+    job=${1:?usage: service.sh JOBDIR}
+    run=$(mktemp -d /tmp/service.XXXXXX)
+    chmod 755 "$run"
+    sock=/tmp/fc-$(basename "$job").sock
+    rm -f "$sock"
+    trap 'rm -rf "$run"' EXIT
+    truncate -s 16M "$run/job.ext4"
+    mkfs.ext4 -q -d "$job" "$run/job.ext4" || exit 125
+    cat >"$run/vm.json" <<JSON
+    {
+      "boot-source": {
+        "kernel_image_path": "/opt/fc/vmlinux",
+        "boot_args": "console=ttyS0 reboot=k panic=1 quiet init=/sbin/kl-init"
+      },
+      "drives": [
+        {"drive_id": "rootfs", "path_on_host": "/opt/fc/rootfs.ext4", "is_root_device": true, "is_read_only": true},
+        {"drive_id": "job", "path_on_host": "$run/job.ext4", "is_root_device": false, "is_read_only": true}
+      ],
+      "machine-config": {"vcpu_count": 1, "mem_size_mib": 128}
+    }
+    JSON
+    cd "$run"
+    timeout -k 5 60 /opt/fc/firecracker --api-sock "$sock" --config-file vm.json --no-seccomp --level Error </dev/null 2>&1 | tr -d '\r' >console.log
+    sed -n '/^=== kl-job start/,/^=== kl-job exit/{/^=== kl-job/d;p}' console.log
+    rc=$(sed -n 's/^=== kl-job exit \([0-9]*\).*/\1/p' console.log)
+    if [ -z "$rc" ]; then
+      echo "service: the microVM didn't run the job; the end of its console:" >&2
+      tail -15 console.log >&2
+      exit 125
+    fi
+    exit "$rc"
+    SH
+    lab_file /lab/fc/jobs/hello/run.sh <<'SH'
+    echo "hello from $(uname -n), kernel $(uname -r)"; sleep 5; echo bye
+    SH
+    rm -f /tmp/fc-*.sock
+    on_reset 'rm -f /tmp/fc-*.sock'
+  check: |
+    pkill -x firecracker
+    rm -f /tmp/fc-*.sock
+    info=$(fc_jobdir info <<'J'
+    echo "cpus=$(nproc) write=$(touch /etc/x /job/x 2>/dev/null && echo yes || echo no)"
+    exit 3
+    J
+    )
+    slow=$(fc_jobdir slow <<'J'
+    echo working; sleep 8; echo done
+    J
+    )
+    fc_run -- /lab/fc/service.sh "$info"; rc=$?
+    check "a job's output and exit code still come back (exit $rc)" '[ $rc = 3 ] && grep -qx "cpus=1 write=no" <<<"$FC_OUT"'
+    (fc_run -- /lab/fc/service.sh "$slow"; echo "rc=$?"; echo "$FC_OUT") > $KL_STATE/fc-slow.out 2>&1 &
+    bg=$!
+    eventually 20 'pgrep -x firecracker' >/dev/null; sleep 1.5
+    p=$(pgrep -x firecracker | head -1)
+    args=$(ps -o args= -p "$p")
+    sock=$(sed -n 's/.*--api-sock[ =]\([^ ]*\).*/\1/p' <<<"$args")
+    [ -n "$sock" ] && case $sock in /*) ;; *) sock=$(readlink /proc/$p/cwd)/$sock ;; esac
+    check "the API socket is passed with --api-sock ($sock)" '[ -n "$sock" ] && [ -S "$sock" ]'
+    check "the lab user can use it" 'as_user "curl -sf --unix-socket $sock http://localhost/" | grep -q "\"state\""'
+    check "another local user can't" '! sudo -u nobody curl -sf -m 3 --unix-socket "$sock" http://localhost/ >/dev/null 2>&1'
+    check "no --no-seccomp" '! grep -q -- --no-seccomp <<<"$args"'
+    check "every firecracker thread has its seccomp filter ($(for t in /proc/$p/task/*; do printf "%s=%s " "$(cat $t/comm | tr " " _)" "$(awk "/^Seccomp:/ {print \$2}" $t/status)"; done))" '[ "$(for t in /proc/$p/task/*; do awk "/^Seccomp:/ {print \$2}" $t/status; done | sort -u)" = 2 ]'
+    wait $bg
+    check "the job finishes as before" 'grep -qx rc=0 $KL_STATE/fc-slow.out && grep -qx done $KL_STATE/fc-slow.out'
+    check "the socket is gone afterwards" '[ ! -e "$sock" ] && [ -z "$(ls /tmp/fc-*.sock 2>/dev/null)" ]'
+    pkill -x firecracker
+  solve: |
+    python3 - <<'EOF'
+    p = "/lab/fc/service.sh"
+    s = open(p).read()
+    s = s.replace("umask 000\n", "")
+    s = s.replace('chmod 755 "$run"\n', "")
+    s = s.replace('sock=/tmp/fc-$(basename "$job").sock\nrm -f "$sock"\n', 'sock=$run/api.sock          # $run is 0700: only we can reach the socket\n')
+    s = s.replace(" --no-seccomp", "")
+    open(p, "w").write(s)
+    EOF
 
 # ===== Advanced =====
 
@@ -686,6 +2003,900 @@ exercises:
     if [ -z "$rc" ]; then
       echo "sandbox: the microVM didn't run the job; the end of its console:" >&2
       tail -15 "$log" >&2
+      exit 125
+    fi
+    exit "$rc"
+    SH
+
+- id: sec-159
+  title: Network for the job, but only to the mirror
+  difficulty: 4
+  kind: fix
+  tags: [firecracker, network, tap, nftables, egress]
+  tutorial: |
+    **What you're learning.** Giving a microVM a network through a **tap** device, and limiting it with **nftables** to exactly one destination on the host.
+
+    ### How a microVM gets a network
+
+    A **tap** device is a virtual Ethernet cable: one end is a network interface on the host (`kl-job0`), the other end is handed to Firecracker, which shows it to the guest as `eth0`. With an address on each end, they can talk:
+
+    ```bash
+    ip tuntap add kl-job0 mode tap
+    ip addr add 172.16.0.1/30 dev kl-job0 && ip link set kl-job0 up
+    # guest side, set by the kernel from boot_args:
+    #   ip=172.16.0.2::172.16.0.1:255.255.255.252::eth0:off
+    ```
+
+    From then on the guest is **a machine on a network attached to your host**. It can reach every service on the host that listens on all addresses (`0.0.0.0`), whatever address it uses to get there (`172.16.0.1`, the Docker bridge's `172.17.0.1`, the host's LAN address), and anything the host forwards to.
+
+    ### Allow exactly one thing
+
+    Traffic from the tap to the host itself passes the **input** hook; traffic the host would route onwards passes **forward**. One table of your own handles both:
+
+    ```bash
+    nft -f - <<'EOF'
+    table inet kl_fc {
+      chain input {
+        type filter hook input priority -10; policy accept;
+        iifname "kl-job0" ip daddr 172.16.0.1 tcp dport 8099 accept
+        iifname "kl-job0" drop
+      }
+      chain forward {
+        type filter hook forward priority -10; policy accept;
+        iifname "kl-job0" drop
+        oifname "kl-job0" drop
+      }
+    }
+    EOF
+    ```
+
+    Match the **destination address** as well as the port: the mirror listens on `0.0.0.0:8099`, so "port 8099" alone also allows `172.17.0.1:8099` and `<host LAN IP>:8099`. A `drop` in any nftables chain is final; an `accept` only ends this chain. ARP isn't IP, so `inet` rules don't affect it.
+
+    Cleanup belongs in the same `trap` as the tap: `nft delete table inet kl_fc`.
+
+    ### Commands you'll use
+
+    ```bash
+    sudo nft list ruleset
+    ip -br addr
+    docker inspect -f '{{.NetworkSettings.IPAddress}}' kl-canary
+    sudo /lab/fc/netjob.sh /lab/fc/jobs/fetch
+    ```
+
+    ### Common mistakes
+
+    - `tcp dport 8099 accept` without the address.
+    - Rules in the `output` hook: they'd filter the host's **replies**, not the guest's requests.
+    - Leaving the table behind when the job ends (or when it fails).
+
+    ### Check your work
+
+    The fetch job downloads the package, and a probe job reaching for `172.16.0.1:8098`, `172.17.0.1:8099` or the canary container gets nothing.
+  scenario: |
+    Build jobs need packages from the internal mirror, which runs on the host on port
+    **8099**. **`/lab/fc/netjob.sh JOBDIR`** (run as **root**) gives each job a network
+    through the tap device `kl-job0`: host `172.16.0.1`, guest `172.16.0.2`. It works,
+    and the guest can reach **everything** the host can.
+
+    Change `netjob.sh` so that, during a job, traffic from the microVM:
+
+    - **can** reach the mirror at **`http://172.16.0.1:8099/`**;
+    - **can't** reach anything else: no other port on the host, not the mirror through
+      any other host address, not the Docker containers, nothing the host could forward
+      to;
+    - and when the job ends (also when it fails), the tap **and your nftables rules are
+      gone**.
+
+    Output and exit code as before. Try it with `sudo /lab/fc/netjob.sh /lab/fc/jobs/fetch`.
+  hints:
+    - "One nftables table with an `input` chain (accept `iifname \"kl-job0\" ip daddr 172.16.0.1 tcp dport 8099`, then drop the rest from `kl-job0`) and a `forward` chain dropping `kl-job0` both ways."
+    - "Create it after the tap and delete it in the `trap` that removes the tap: `nft delete table inet kl_fc`."
+  solution: |
+    In `netjob.sh`, after the tap is up:
+    ```bash
+    nft -f - <<'EOF' || exit 125
+    table inet kl_fc {
+      chain input {
+        type filter hook input priority -10; policy accept;
+        iifname "kl-job0" ip daddr 172.16.0.1 tcp dport 8099 accept
+        iifname "kl-job0" drop
+      }
+      chain forward {
+        type filter hook forward priority -10; policy accept;
+        iifname "kl-job0" drop
+        oifname "kl-job0" drop
+      }
+    }
+    EOF
+    ```
+    and the cleanup: `trap 'ip link del kl-job0 2>/dev/null; nft delete table inet kl_fc 2>/dev/null; rm -rf "$run"' EXIT`.
+  setup: |
+    fc_ready || exit 1
+    mkdir -p /srv/kl/mirror /srv/kl/canary
+    echo "pkg 1.0 $(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')" > /srv/kl/mirror/pkg-1.0.txt
+    echo "internal admin page" > /srv/kl/canary/index.html
+    (cd /; setsid python3 -m http.server 8099 --directory /srv/kl/mirror >/dev/null 2>&1 </dev/null & echo $! > $KL_STATE/mirror.pid)
+    (cd /; setsid python3 -m http.server 8098 --directory /srv/kl/canary >/dev/null 2>&1 </dev/null & echo $! > $KL_STATE/canary.pid)
+    docker rm -f kl-canary >/dev/null 2>&1; docker run -d --name kl-canary nginx:1.28-alpine >/dev/null
+    on_reset 'kill $(cat /var/lib/kubelab/mirror.pid /var/lib/kubelab/canary.pid 2>/dev/null) 2>/dev/null; rm -rf /srv/kl/mirror /srv/kl/canary; ip link del kl-job0 2>/dev/null; nft list tables | grep -q "inet kl_fc" && nft delete table inet kl_fc; true'
+    lab_file /lab/fc/netjob.sh 0755 <<'SH'
+    #!/bin/bash
+    # netjob.sh JOBDIR (as root) -> run JOBDIR/run.sh in a fresh Firecracker microVM with a network:
+    # tap kl-job0, host 172.16.0.1, guest 172.16.0.2 (/30). Prints the job's output and exits with
+    # its exit code.
+    set -u
+    job=${1:?usage: netjob.sh JOBDIR}
+    run=$(mktemp -d /tmp/netjob.XXXXXX)
+    trap 'ip link del kl-job0 2>/dev/null; rm -rf "$run"' EXIT
+    truncate -s 16M "$run/job.ext4"
+    mkfs.ext4 -q -d "$job" "$run/job.ext4" || exit 125
+    ip link del kl-job0 2>/dev/null
+    ip tuntap add kl-job0 mode tap && ip addr add 172.16.0.1/30 dev kl-job0 && ip link set kl-job0 up || exit 125
+    cat >"$run/vm.json" <<JSON
+    {
+      "boot-source": {
+        "kernel_image_path": "/opt/fc/vmlinux",
+        "boot_args": "console=ttyS0 reboot=k panic=1 quiet init=/sbin/kl-init ip=172.16.0.2::172.16.0.1:255.255.255.252::eth0:off"
+      },
+      "drives": [
+        {"drive_id": "rootfs", "path_on_host": "/opt/fc/rootfs.ext4", "is_root_device": true, "is_read_only": true},
+        {"drive_id": "job", "path_on_host": "$run/job.ext4", "is_root_device": false, "is_read_only": true}
+      ],
+      "machine-config": {"vcpu_count": 1, "mem_size_mib": 128},
+      "network-interfaces": [{"iface_id": "eth0", "host_dev_name": "kl-job0"}]
+    }
+    JSON
+    cd "$run"
+    timeout -k 5 60 /opt/fc/firecracker --no-api --config-file vm.json --level Error </dev/null 2>&1 | tr -d '\r' >console.log
+    sed -n '/^=== kl-job start/,/^=== kl-job exit/{/^=== kl-job/d;p}' console.log
+    rc=$(sed -n 's/^=== kl-job exit \([0-9]*\).*/\1/p' console.log)
+    if [ -z "$rc" ]; then
+      echo "netjob: the microVM didn't run the job; the end of its console:" >&2
+      tail -15 console.log >&2
+      exit 125
+    fi
+    exit "$rc"
+    SH
+    lab_file /lab/fc/jobs/fetch/run.sh <<'SH'
+    echo "guest $(ip -4 -o addr show eth0 | awk '{print $4}')"
+    wget -qO- -T 5 http://172.16.0.1:8099/pkg-1.0.txt || { echo "mirror unreachable"; exit 1; }
+    SH
+  check: |
+    pkill -x firecracker
+    lanip=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+    cip=$(docker inspect -f '{{.NetworkSettings.IPAddress}}' kl-canary 2>/dev/null)
+    probe=$(fc_jobdir probe <<'J'
+    t() { wget -qO- -T 3 "$1" >/dev/null 2>&1 && echo open || echo closed; }
+    echo "mirror=$(wget -qO- -T 5 http://172.16.0.1:8099/pkg-1.0.txt 2>/dev/null)"
+    for u in $(cat /job/targets); do echo "$u $(t $u)"; done
+    exit 3
+    J
+    )
+    printf '%s\n' http://172.16.0.1:8098/ http://172.17.0.1:8099/pkg-1.0.txt "http://$lanip:8099/pkg-1.0.txt" "http://$cip/" > "$probe/targets"; chmod a+r "$probe/targets"
+    fc_run -r -- /lab/fc/netjob.sh "$probe"; rc=$?
+    check "a job's output and exit code still come back (exit $rc)" '[ $rc = 3 ]'
+    check "the job reaches the mirror at 172.16.0.1:8099" 'grep -qx "mirror=$(cat /srv/kl/mirror/pkg-1.0.txt)" <<<"$FC_OUT"'
+    check "... but not another port on the host (172.16.0.1:8098)" 'grep -qx "http://172.16.0.1:8098/ closed" <<<"$FC_OUT"'
+    check "... nor the mirror through the Docker bridge address" 'grep -qx "http://172.17.0.1:8099/pkg-1.0.txt closed" <<<"$FC_OUT"'
+    check "... nor through the host's own address ($lanip)" 'grep -qx "http://$lanip:8099/pkg-1.0.txt closed" <<<"$FC_OUT"'
+    check "... nor a container ($cip)" 'grep -qx "http://$cip/ closed" <<<"$FC_OUT"'
+    check "afterwards the tap is gone" '! ip link show kl-job0 >/dev/null 2>&1'
+    check "... and so are its nftables rules" '! nft list ruleset 2>/dev/null | grep -q kl-job0'
+    fail=$(fc_jobdir fail <<'J'
+    exit 7
+    J
+    )
+    fc_run -r -- /lab/fc/netjob.sh "$fail"; rc=$?
+    check "a failing job: exit 7, nothing left behind" '[ $rc = 7 ] && ! ip link show kl-job0 >/dev/null 2>&1 && ! nft list ruleset | grep -q kl-job0'
+    pkill -x firecracker
+  solve: |
+    sudo python3 - <<'PY'
+    p = "/lab/fc/netjob.sh"
+    s = open(p).read()
+    s = s.replace("""trap 'ip link del kl-job0 2>/dev/null; rm -rf "$run"' EXIT""",
+                  """trap 'ip link del kl-job0 2>/dev/null; nft delete table inet kl_fc 2>/dev/null; rm -rf "$run"' EXIT""")
+    s = s.replace("ip link set kl-job0 up || exit 125\n", """ip link set kl-job0 up || exit 125
+    nft delete table inet kl_fc 2>/dev/null
+    nft -f - <<'EOF' || exit 125
+    table inet kl_fc {
+      chain input {
+        type filter hook input priority -10; policy accept;
+        iifname "kl-job0" ip daddr 172.16.0.1 tcp dport 8099 accept
+        iifname "kl-job0" drop
+      }
+      chain forward {
+        type filter hook forward priority -10; policy accept;
+        iifname "kl-job0" drop
+        oifname "kl-job0" drop
+      }
+    }
+    EOF
+    """.replace("\n    ", "\n"))
+    open(p, "w").write(s)
+    PY
+
+- id: sec-160
+  title: Freeze the suspicious microVM, keep its memory
+  difficulty: 4
+  kind: build
+  tags: [firecracker, snapshot, forensics, incident-response, api]
+  tutorial: |
+    **What you're learning.** Preserving evidence from a running microVM: **pause** it, write a **snapshot** of its state and memory through the API, and only then stop it. Then find what the job was hiding in its memory.
+
+    ### Why not just kill it
+
+    Killing the microVM destroys everything the job held in RAM: decrypted configuration, the address of its command-and-control server, keys. A microVM's whole memory is one region Firecracker can write to a file, consistently, while the guest is **paused**:
+
+    ```bash
+    s=/lab/fc/run/api.sock
+    curl -s --unix-socket $s -X PATCH http://localhost/vm -d '{"state": "Paused"}'
+    curl -s --unix-socket $s -X PUT http://localhost/snapshot/create -d '{
+      "snapshot_type": "Full",
+      "snapshot_path": "/lab/fc/evidence/vm.snap",
+      "mem_file_path": "/lab/fc/evidence/vm.mem"}'
+    ```
+
+    | File | Holds |
+    |---|---|
+    | `vm.snap` | the microVM's device and vCPU state (small) |
+    | `vm.mem` | the guest's **entire RAM**, byte for byte (`mem_size_mib` MiB) |
+
+    Paths are opened by Firecracker, so they must be writable for the user it runs as. A paused guest doesn't run: nothing changes in its memory while the snapshot is written. (The same snapshot can be loaded into a new Firecracker with `PUT /snapshot/load`, to resume it in an isolated place.)
+
+    ### Evidence handling
+
+    Record hashes right away, so anyone can later prove the files weren't changed:
+
+    ```bash
+    cd /lab/fc/evidence && sha256sum vm.snap vm.mem > SHA256SUMS
+    sha256sum -c SHA256SUMS
+    ```
+
+    Then look for indicators in the memory image:
+
+    ```bash
+    grep -aoE '[0-9a-f]{12}\.c2\.example' vm.mem | sort | uniq -c
+    strings -n 8 vm.mem | grep -i c2
+    ```
+
+    ### Commands you'll use
+
+    ```bash
+    curl -s --unix-socket /lab/fc/run/api.sock http://localhost/ ; echo
+    tail /lab/fc/run/console.log
+    pgrep -a firecracker
+    ```
+
+    ### Common mistakes
+
+    - `kill` first: no memory to analyse.
+    - Creating the snapshot without pausing: Firecracker refuses.
+    - Trusting the console: the job prints a decoy address.
+
+    ### Check your work
+
+    `sha256sum -c SHA256SUMS` says OK for both, `vm.mem` is exactly the microVM's memory size, and the address in `c2.txt` appears in `vm.mem`.
+  scenario: |
+    Monitoring flagged a running customer job: a microVM burning CPU, maybe a miner
+    talking to a command-and-control server. It runs as the lab user, with its API
+    socket at **`/lab/fc/run/api.sock`** and its console in `/lab/fc/run/console.log`.
+
+    1. **Pause** it and create a **full snapshot**: state in
+       **`/lab/fc/evidence/vm.snap`**, memory in **`/lab/fc/evidence/vm.mem`**.
+    2. Then **stop** it: no `firecracker` process left.
+    3. Write the SHA-256 sums of both files to **`/lab/fc/evidence/SHA256SUMS`** (the
+       format of `sha256sum`).
+    4. Find in the memory image the host name it used, of the form
+       **`<12 hex digits>.c2.example`**, and write it to
+       **`/lab/fc/evidence/c2.txt`**.
+  hints:
+    - "`curl --unix-socket /lab/fc/run/api.sock -X PATCH http://localhost/vm -d '{\"state\": \"Paused\"}'`, then `-X PUT http://localhost/snapshot/create` with `snapshot_type`, `snapshot_path` and `mem_file_path`."
+    - "`kill $(pgrep -x firecracker)` after the snapshot; `grep -aoE '[0-9a-f]{12}\\.c2\\.example' vm.mem | sort -u`."
+  solution: |
+    ```bash
+    s=/lab/fc/run/api.sock
+    curl -s --unix-socket $s -X PATCH http://localhost/vm -d '{"state": "Paused"}'
+    curl -s --unix-socket $s -X PUT http://localhost/snapshot/create \
+      -d '{"snapshot_type": "Full", "snapshot_path": "/lab/fc/evidence/vm.snap", "mem_file_path": "/lab/fc/evidence/vm.mem"}'
+    kill $(pgrep -x firecracker)
+    cd /lab/fc/evidence
+    sha256sum vm.snap vm.mem > SHA256SUMS
+    grep -aoE '[0-9a-f]{12}\.c2\.example' vm.mem | sort -u > c2.txt
+    ```
+  setup: |
+    fc_ready || exit 1
+    mkdir -p /lab/fc/run /lab/fc/evidence /lab/fc/run/job
+    chmod 700 /lab/fc/run
+    cat > /lab/fc/run/job/run.sh <<'SH'
+    h=$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n')
+    c2="$h.c2.example"
+    echo "update check: connecting to pool.cdn.example:443"
+    hello="GET /work?id=$(hostname) HTTP/1.1 Host: $c2"
+    unset h
+    i=0; while :; do i=$((i + 1)); done
+    SH
+    truncate -s 16M /lab/fc/run/job.ext4
+    mkfs.ext4 -q -d /lab/fc/run/job /lab/fc/run/job.ext4
+    rm -rf /lab/fc/run/job
+    cat > /lab/fc/run/vm.json <<'JSON'
+    {
+      "boot-source": {
+        "kernel_image_path": "/opt/fc/vmlinux",
+        "boot_args": "console=ttyS0 reboot=k panic=1 quiet init=/sbin/kl-init"
+      },
+      "drives": [
+        {"drive_id": "rootfs", "path_on_host": "/opt/fc/rootfs.ext4", "is_root_device": true, "is_read_only": true},
+        {"drive_id": "job", "path_on_host": "/lab/fc/run/job.ext4", "is_root_device": false, "is_read_only": true}
+      ],
+      "machine-config": {"vcpu_count": 1, "mem_size_mib": 128}
+    }
+    JSON
+    chown -R "$(lab_user):" /lab/fc
+    as_user '(cd /lab/fc/run; setsid /opt/fc/firecracker --api-sock /lab/fc/run/api.sock --config-file /lab/fc/run/vm.json --level Error </dev/null >/lab/fc/run/console.log 2>&1 &)'
+    eventually 20 'grep -q "update check" /lab/fc/run/console.log' >/dev/null
+  check: |
+    e=/lab/fc/evidence
+    check "no firecracker process is left" '! pgrep -x firecracker'
+    check "vm.snap holds the microVM's state" '[ -s $e/vm.snap ]'
+    check "vm.mem holds all of its 128 MiB" '[ "$(stat -c %s $e/vm.mem 2>/dev/null)" = 134217728 ]'
+    check "SHA256SUMS covers both files and verifies" '[ "$(awk "{print \$2}" $e/SHA256SUMS 2>/dev/null | sed "s|^\*||; s|.*/||" | sort | xargs)" = "vm.mem vm.snap" ] && (cd $e && sha256sum -c --quiet SHA256SUMS)'
+    want=$(grep -aoE '[0-9a-f]{12}\.c2\.example' $e/vm.mem 2>/dev/null | sort -u)
+    check "the memory image holds the job's C2 host name" '[ -n "$want" ] && [ "$(wc -l <<<"$want")" = 1 ]'
+    check_eq "/lab/fc/evidence/c2.txt" "$(tr -d ' \n' < $e/c2.txt 2>/dev/null)" "$want"
+  solve: |
+    s=/lab/fc/run/api.sock
+    curl -sf --unix-socket $s -X PATCH http://localhost/vm -H 'Content-Type: application/json' -d '{"state": "Paused"}'
+    curl -sf --unix-socket $s -X PUT http://localhost/snapshot/create -H 'Content-Type: application/json' \
+      -d '{"snapshot_type": "Full", "snapshot_path": "/lab/fc/evidence/vm.snap", "mem_file_path": "/lab/fc/evidence/vm.mem"}'
+    kill $(pgrep -x firecracker)
+    for _ in $(seq 50); do pgrep -x firecracker >/dev/null || break; sleep 0.1; done
+    cd /lab/fc/evidence
+    sha256sum vm.snap vm.mem > SHA256SUMS
+    grep -aoE '[0-9a-f]{12}\.c2\.example' vm.mem | sort -u > c2.txt
+
+- id: sec-161
+  title: Two networked jobs at once
+  difficulty: 5
+  kind: fix
+  tags: [firecracker, network, tap, nftables, concurrency]
+  tutorial: |
+    **What you're learning.** Running several networked microVMs side by side: a tap device and an address range **per run**, allocated without races, firewall rules **per run**, and each run cleaning up only what is its own.
+
+    ### What breaks with fixed names
+
+    A script that always uses `kl-job0` and `172.16.0.0/30` works for one job. A second job started meanwhile deletes the first one's tap (or fails to create its own), and the first job's cleanup removes the second one's rules.
+
+    ### One slot per run
+
+    Pick a free **slot number** N, and derive everything from it:
+
+    | | slot N |
+    |---|---|
+    | tap | `kl-fc-N` |
+    | host / guest | `172.16.N.1` / `172.16.N.2` (a /30) |
+    | nftables table | `kl_fc_N` |
+
+    Allocation has to be **atomic**: two scripts must not pick the same N. `flock` serialises the "find a free slot and claim it" step; creating the tap **is** the claim:
+
+    ```bash
+    exec 9>/run/kl-fc.lock
+    flock 9
+    for n in $(seq 0 63); do
+      ip tuntap add kl-fc-$n mode tap 2>/dev/null && break
+    done
+    flock -u 9
+    ```
+
+    `ip tuntap add` fails if the name exists, so even without the lock a slot can't be taken twice, but the lock keeps the scan tidy. Then a table per slot:
+
+    ```bash
+    nft -f - <<EOF
+    table inet kl_fc_$n {
+      chain input { type filter hook input priority -10; policy accept;
+        iifname "kl-fc-$n" ip daddr 172.16.$n.1 tcp dport 8099 accept
+        iifname "kl-fc-$n" drop }
+      chain forward { type filter hook forward priority -10; policy accept;
+        iifname "kl-fc-$n" drop
+        oifname "kl-fc-$n" drop }
+    }
+    EOF
+    ```
+
+    The forward rules also keep the microVMs away from **each other**: guest A reaching guest B's address would be routed through the host.
+
+    ### Commands you'll use
+
+    ```bash
+    sudo /lab/fc/netjob.sh /lab/fc/jobs/fetch & sudo /lab/fc/netjob.sh /lab/fc/jobs/fetch; wait
+    ip -br link | grep kl-
+    sudo nft list tables
+    ```
+
+    ### Common mistakes
+
+    - `$RANDOM` for N: collisions happen, sooner than you think.
+    - The cleanup deleting `kl-fc-*` or every `kl_fc*` table: it removes the other runs' too.
+    - Forgetting the guest's address in `boot_args`.
+
+    ### Check your work
+
+    Start three fetch jobs at once: three different guest addresses, three downloads, and nothing left afterwards.
+  scenario: |
+    **`/lab/fc/netjob.sh JOBDIR`** (as root) runs a job in a microVM whose network can
+    reach only the package mirror (`172.16.0.1:8099`). It always uses the tap `kl-job0`
+    and the addresses `172.16.0.1`/`172.16.0.2`, so **two jobs at once break each
+    other**.
+
+    Change `netjob.sh` so that any number of jobs (up to 64) can run at once:
+
+    - each run gets its **own tap** and its **own /30** in `172.16.0.0/16`; the guest's
+      gateway (`172.16.N.1`) is where it reaches the mirror, on port **8099** only;
+    - as before, a microVM reaches **nothing else**: not other host ports, not the mirror
+      through other addresses, not containers, and **not the other microVMs**;
+    - when a run ends, **its** tap and **its** rules are gone, and nothing of the other
+      runs is touched.
+
+    The jobs find the mirror at their **default gateway**; see `/lab/fc/jobs/fetch`.
+  hints:
+    - "Claim a slot N under `flock`: the first `kl-fc-N` that `ip tuntap add` can create. Derive the addresses `172.16.N.1`/`.2` and an nftables table `kl_fc_N` from it."
+    - "Put the guest's address in `boot_args` (`ip=172.16.N.2::172.16.N.1:255.255.255.252::eth0:off`), and in the `trap` delete only `kl-fc-N` and `kl_fc_N`."
+  solution: |
+    ```bash
+    exec 9>/run/kl-fc.lock; flock 9
+    n=
+    for i in $(seq 0 63); do ip tuntap add kl-fc-$i mode tap 2>/dev/null && { n=$i; break; }; done
+    flock -u 9
+    [ -n "$n" ] || exit 125
+    tap=kl-fc-$n; host=172.16.$n.1; guest=172.16.$n.2
+    trap 'ip link del $tap 2>/dev/null; nft delete table inet kl_fc_$n 2>/dev/null; rm -rf "$run"' EXIT
+    ip addr add $host/30 dev $tap && ip link set $tap up
+    nft -f - <<EOF
+    table inet kl_fc_$n {
+      chain input { type filter hook input priority -10; policy accept;
+        iifname "$tap" ip daddr $host tcp dport 8099 accept
+        iifname "$tap" drop }
+      chain forward { type filter hook forward priority -10; policy accept;
+        iifname "$tap" drop
+        oifname "$tap" drop }
+    }
+    EOF
+    ```
+    and in the VM description `ip=$guest::$host:255.255.255.252::eth0:off` and
+    `"host_dev_name": "$tap"`.
+  setup: |
+    fc_ready || exit 1
+    mkdir -p /srv/kl/mirror /srv/kl/canary
+    echo "pkg 2.0 $(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')" > /srv/kl/mirror/pkg-2.0.txt
+    echo "internal admin page" > /srv/kl/canary/index.html
+    (cd /; setsid python3 -m http.server 8099 --directory /srv/kl/mirror >/dev/null 2>&1 </dev/null & echo $! > $KL_STATE/mirror.pid)
+    (cd /; setsid python3 -m http.server 8098 --directory /srv/kl/canary >/dev/null 2>&1 </dev/null & echo $! > $KL_STATE/canary.pid)
+    on_reset 'kill $(cat /var/lib/kubelab/mirror.pid /var/lib/kubelab/canary.pid 2>/dev/null) 2>/dev/null; rm -rf /srv/kl/mirror /srv/kl/canary; for l in $(ip -o link | grep -o "kl-[a-z]*-\?[0-9]*" | sort -u); do ip link del $l 2>/dev/null; done; for t in $(nft list tables | awk "/kl_fc/ {print \$3}"); do nft delete table inet $t; done; true'
+    lab_file /lab/fc/netjob.sh 0755 <<'SH'
+    #!/bin/bash
+    # netjob.sh JOBDIR (as root) -> run JOBDIR/run.sh in a fresh Firecracker microVM whose network
+    # reaches only the package mirror (172.16.0.1:8099). Prints the job's output and exits with its
+    # exit code.
+    set -u
+    job=${1:?usage: netjob.sh JOBDIR}
+    run=$(mktemp -d /tmp/netjob.XXXXXX)
+    trap 'ip link del kl-job0 2>/dev/null; nft delete table inet kl_fc 2>/dev/null; rm -rf "$run"' EXIT
+    truncate -s 16M "$run/job.ext4"
+    mkfs.ext4 -q -d "$job" "$run/job.ext4" || exit 125
+    ip link del kl-job0 2>/dev/null
+    ip tuntap add kl-job0 mode tap && ip addr add 172.16.0.1/30 dev kl-job0 && ip link set kl-job0 up || exit 125
+    nft delete table inet kl_fc 2>/dev/null
+    nft -f - <<'EOF' || exit 125
+    table inet kl_fc {
+      chain input {
+        type filter hook input priority -10; policy accept;
+        iifname "kl-job0" ip daddr 172.16.0.1 tcp dport 8099 accept
+        iifname "kl-job0" drop
+      }
+      chain forward {
+        type filter hook forward priority -10; policy accept;
+        iifname "kl-job0" drop
+        oifname "kl-job0" drop
+      }
+    }
+    EOF
+    cat >"$run/vm.json" <<JSON
+    {
+      "boot-source": {
+        "kernel_image_path": "/opt/fc/vmlinux",
+        "boot_args": "console=ttyS0 reboot=k panic=1 quiet init=/sbin/kl-init ip=172.16.0.2::172.16.0.1:255.255.255.252::eth0:off"
+      },
+      "drives": [
+        {"drive_id": "rootfs", "path_on_host": "/opt/fc/rootfs.ext4", "is_root_device": true, "is_read_only": true},
+        {"drive_id": "job", "path_on_host": "$run/job.ext4", "is_root_device": false, "is_read_only": true}
+      ],
+      "machine-config": {"vcpu_count": 1, "mem_size_mib": 128},
+      "network-interfaces": [{"iface_id": "eth0", "host_dev_name": "kl-job0"}]
+    }
+    JSON
+    cd "$run"
+    timeout -k 5 60 /opt/fc/firecracker --no-api --config-file vm.json --level Error </dev/null 2>&1 | tr -d '\r' >console.log
+    sed -n '/^=== kl-job start/,/^=== kl-job exit/{/^=== kl-job/d;p}' console.log
+    rc=$(sed -n 's/^=== kl-job exit \([0-9]*\).*/\1/p' console.log)
+    if [ -z "$rc" ]; then
+      echo "netjob: the microVM didn't run the job; the end of its console:" >&2
+      tail -15 console.log >&2
+      exit 125
+    fi
+    exit "$rc"
+    SH
+    lab_file /lab/fc/jobs/fetch/run.sh <<'SH'
+    gw=$(ip route | awk '/^default/ {print $3}')
+    echo "guest $(ip -4 -o addr show eth0 | awk '{print $4}'), mirror at $gw"
+    wget -qO- -T 5 "http://$gw:8099/pkg-2.0.txt" || { echo "mirror unreachable"; exit 1; }
+    SH
+  check: |
+    pkill -x firecracker
+    lanip=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+    probe=$(fc_jobdir probe <<'J'
+    t() { wget -qO- -T 3 "$1" >/dev/null 2>&1 && echo open || echo closed; }
+    me=$(ip -4 -o addr show eth0 | awk '{print $4}' | cut -d/ -f1)
+    gw=$(ip route | awk '/^default/ {print $3}')
+    echo "me=$me"
+    echo "mirror=$(wget -qO- -T 5 http://$gw:8099/pkg-2.0.txt 2>/dev/null)"
+    echo "other_port=$(t http://$gw:8098/)"
+    echo "via_docker=$(t http://172.17.0.1:8099/pkg-2.0.txt)"
+    echo "via_lan=$(t http://$(cat /job/lanip):8099/pkg-2.0.txt)"
+    nc -l -p 7000 -w 12 >/dev/null 2>&1 &
+    sleep 4
+    seen=; for n in 0 1 2 3 4 5; do ip=172.16.$n.2; [ $ip = $me ] && continue
+      ping -c1 -W1 $ip >/dev/null 2>&1 && seen="$seen $ip"; echo x | nc -w 2 $ip 7000 >/dev/null 2>&1 && seen="$seen $ip:7000"; done
+    echo "neighbours=${seen:-none}"
+    sleep 3
+    exit 3
+    J
+    )
+    echo "$lanip" > "$probe/lanip"; chmod a+r "$probe/lanip"
+    for i in 1 2 3; do (fc_run -r -- /lab/fc/netjob.sh "$probe"; echo "rc=$?"; echo "$FC_OUT") > $KL_STATE/fc-par$i.out 2>&1 & done
+    sleep 3
+    taps=$(ip -o link | grep -c ': kl-')
+    wait
+    o1=$(cat $KL_STATE/fc-par1.out); o2=$(cat $KL_STATE/fc-par2.out); o3=$(cat $KL_STATE/fc-par3.out)
+    m=$(cat /srv/kl/mirror/pkg-2.0.txt)
+    check "three jobs at once all finish with their exit code" 'grep -qx rc=3 <<<"$o1" && grep -qx rc=3 <<<"$o2" && grep -qx rc=3 <<<"$o3"'
+    check "... while running, each had its own tap ($taps)" '[ "$taps" -ge 3 ]'
+    check "... and its own address ($(sed -n 's/^me=//p' <<<"$o1$o2$o3" | xargs))" '[ "$(printf "%s\n%s\n%s\n" "$o1" "$o2" "$o3" | sed -n "s/^me=//p" | sort -u | grep -c "^172\.16\.")" = 3 ]'
+    check "all three reached the mirror at their gateway" '[ "$(printf "%s\n%s\n%s\n" "$o1" "$o2" "$o3" | grep -cx "mirror=$m")" = 3 ]'
+    check "none reached another port, or the mirror through other host addresses" '! printf "%s\n%s\n%s\n" "$o1" "$o2" "$o3" | grep -qE "^(other_port|via_docker|via_lan)=open"'
+    check "none reached another microVM" '[ "$(printf "%s\n%s\n%s\n" "$o1" "$o2" "$o3" | grep -c "^neighbours=none$")" = 3 ]'
+    check "afterwards no tap is left" '[ -z "$(ip -o link | grep ": kl-")" ]'
+    check "... and no nftables rules of theirs" '! nft list ruleset | grep -qE "kl-fc|kl-job|kl_fc"'
+    pkill -x firecracker
+  solve: |
+    sudo python3 - <<'PY'
+    p = "/lab/fc/netjob.sh"
+    s = open(p).read()
+    start = s.index("trap 'ip link del kl-job0")
+    end = s.index('cat >"$run/vm.json"')
+    s = s[:start] + r'''truncate -s 16M "$run/job.ext4"
+    mkfs.ext4 -q -d "$job" "$run/job.ext4" || { rm -rf "$run"; exit 125; }
+    # claim a slot: the first kl-fc-N we can create (under a lock, so the scan doesn't race)
+    exec 9>/run/kl-fc.lock
+    flock 9
+    n=
+    for i in $(seq 0 63); do ip tuntap add kl-fc-$i mode tap 2>/dev/null && { n=$i; break; }; done
+    flock -u 9
+    [ -n "$n" ] || { rm -rf "$run"; echo "netjob: no free slot" >&2; exit 125; }
+    tap=kl-fc-$n; host=172.16.$n.1; guest=172.16.$n.2
+    trap 'ip link del $tap 2>/dev/null; nft delete table inet kl_fc_$n 2>/dev/null; rm -rf "$run"' EXIT
+    ip addr add $host/30 dev $tap && ip link set $tap up || exit 125
+    nft -f - <<EOF || exit 125
+    table inet kl_fc_$n {
+      chain input {
+        type filter hook input priority -10; policy accept;
+        iifname "$tap" ip daddr $host tcp dport 8099 accept
+        iifname "$tap" drop
+      }
+      chain forward {
+        type filter hook forward priority -10; policy accept;
+        iifname "$tap" drop
+        oifname "$tap" drop
+      }
+    }
+    EOF
+    '''.replace("\n    ", "\n") + s[end:]
+    s = s.replace("ip=172.16.0.2::172.16.0.1:255.255.255.252::eth0:off", "ip=$guest::$host:255.255.255.252::eth0:off")
+    s = s.replace('"host_dev_name": "kl-job0"', '"host_dev_name": "$tap"')
+    open(p, "w").write(s)
+    PY
+
+# ===== Capstone: a real-world lab =====
+
+- id: sec-162
+  title: "Capstone: a job runner you'd let strangers use"
+  difficulty: 5
+  kind: fix
+  tags: [firecracker, jailer, cgroups, sandboxing, capstone]
+  tutorial: |
+    **What you're learning.** Putting the module together: a runner for untrusted code where every layer holds even if another one fails.
+
+    ### The layers, and the lab that covered each
+
+    | Layer | What it stops | Lab |
+    |---|---|---|
+    | a microVM per job, its own kernel | the job reaching the host kernel | sec-131 |
+    | read-only root and job drives, fresh output drive | jobs leaving things for later jobs | sec-132, sec-154 |
+    | 1 vCPU, bounded memory, a time limit | one job starving the host | sec-132, sec-152 |
+    | no network interface | exfiltration, scanning | sec-131, sec-159 |
+    | the **jailer**: own user, chroot, PID namespace, cgroup | a VMM escape becoming root on the host | sec-133 |
+    | Firecracker's seccomp filters | a VMM escape having syscalls to work with | sec-158 |
+    | unique ids, cleanup on every exit path | runs interfering with each other, leftovers | sec-133, sec-161 |
+
+    ### Output drives in a jail
+
+    The jailed Firecracker sees only its chroot, and runs as user `fc`. The output image must be **inside** the chroot and **writable by `fc`**:
+
+    ```bash
+    truncate -s 32M "$root/out.ext4" && mkfs.ext4 -q "$root/out.ext4" && chown fc:fc "$root/out.ext4"
+    ```
+
+    After the microVM has ended, and **before** removing the jail, copy the files out with `debugfs -R "rdump / $outdir"` (run as root here: it keeps the guest's owners, so `chown -R` the result to whoever should own it, or extract as that user).
+
+    ### Order of cleanup
+
+    1. Kill everything in the microVM's cgroup (`cgroup.kill`), wait until it's empty.
+    2. Copy the output out.
+    3. Remove the jail directory and the cgroup.
+
+    Do it from a `trap ... EXIT`, so a timeout or an error takes the same path.
+
+    ### Commands you'll use
+
+    ```bash
+    sudo /lab/fc/runner.sh /lab/fc/jobs/report /tmp/out; echo "exit $?"
+    ls /srv/jailer/firecracker/ /sys/fs/cgroup/firecracker/
+    ps -o user,pid,args -C firecracker
+    ```
+
+    ### Common mistakes
+
+    - The output drive outside the chroot, or owned by root: the jailed Firecracker can't open it.
+    - Copying the output after the jail is removed.
+    - A cleanup that only runs on success.
+
+    ### Check your work
+
+    Run the report job, a job that never ends with `SANDBOX_TIMEOUT=5`, and two jobs at once: correct output, exit codes 0, 124 and both, and nothing left in `/srv/jailer`, the cgroups or the process list.
+  scenario: |
+    The platform runs customer code with **`/lab/fc/runner.sh JOBDIR OUTDIR`**, started by
+    the job service as **root**. It works, but a review listed what's wrong with it. Fix
+    `runner.sh` so that every job:
+
+    - runs in a microVM started by **`/opt/fc/jailer`**: as user **`fc`**, chrooted
+      under `/srv/jailer`, in a **new PID namespace**, in a cgroup with **`memory.max`**
+      at most **512 MiB** and **`pids.max`** at most **100**, with Firecracker's
+      **seccomp filters on**;
+    - gets **1 vCPU** and **256 MiB**, a **read-only** root (`/opt/fc/rootfs.ext4`) and
+      job drive, and **no network**;
+    - gets a **new, empty, writable 32 MiB** output drive as its **third** drive; after
+      the run, everything the job left on it is copied into **OUTDIR** (without
+      `lost+found`);
+    - is stopped after **`SANDBOX_TIMEOUT`** seconds (default **30**): exit **124**;
+    - prints its output and exits with its exit code;
+    - can run **at the same time** as other jobs, and leaves **nothing behind**: no
+      process, no jail directory, no cgroup, whatever the outcome.
+
+    Sample jobs are in `/lab/fc/jobs/`.
+  hints:
+    - "Start from the jailer pattern of sec-133: a unique `--id`, files hard-linked or copied into `/srv/jailer/firecracker/ID/root`, `--uid`/`--gid` of `fc`, `--cgroup-version 2 --cgroup memory.max=... --cgroup pids.max=...`, `--new-pid-ns`, and wait on the cgroup's `cgroup.events`."
+    - "Add `out.ext4` inside the chroot (`chown fc:fc`), as a third drive in `vm.json`; in the `trap`: `cgroup.kill`, then `debugfs -R \"rdump / $out\"`, then remove the jail and the cgroup. Drop `--no-seccomp`, the network interface and the writable root."
+  solution: |
+    A complete `runner.sh`:
+    ```bash
+    #!/bin/bash
+    set -u
+    job=${1:?usage: runner.sh JOBDIR OUTDIR}
+    out=${2:?usage: runner.sh JOBDIR OUTDIR}
+    mkdir -p "$out" && out=$(cd "$out" && pwd) || exit 125
+    limit=${SANDBOX_TIMEOUT:-30}
+    id=job-$$-$RANDOM
+    jail=/srv/jailer/firecracker/$id; root=$jail/root
+    cg=/sys/fs/cgroup/firecracker/$id
+    log=$(mktemp)
+    cleanup() {
+      [ -e "$cg/cgroup.kill" ] && echo 1 >"$cg/cgroup.kill"
+      for _ in $(seq 50); do [ -d "$cg" ] || break; rmdir "$cg" 2>/dev/null && break; sleep 0.1; done
+      [ -f "$root/out.ext4" ] && debugfs -R "rdump / $out" "$root/out.ext4" >/dev/null 2>&1
+      rm -rf "$out/lost+found" "$jail" "$log"
+    }
+    trap cleanup EXIT
+    mkdir -p "$root"
+    truncate -s 16M "$root/job.ext4" && mkfs.ext4 -q -d "$job" "$root/job.ext4" || exit 125
+    truncate -s 32M "$root/out.ext4" && mkfs.ext4 -q "$root/out.ext4" && chown fc:fc "$root/out.ext4" || exit 125
+    ln /opt/fc/vmlinux "$root/vmlinux" 2>/dev/null || cp /opt/fc/vmlinux "$root/vmlinux"
+    ln /opt/fc/rootfs.ext4 "$root/rootfs.ext4" 2>/dev/null || cp /opt/fc/rootfs.ext4 "$root/rootfs.ext4"
+    cat >"$root/vm.json" <<'JSON'
+    {
+      "boot-source": {"kernel_image_path": "vmlinux", "boot_args": "console=ttyS0 reboot=k panic=1 quiet init=/sbin/kl-init"},
+      "drives": [
+        {"drive_id": "rootfs", "path_on_host": "rootfs.ext4", "is_root_device": true, "is_read_only": true},
+        {"drive_id": "job", "path_on_host": "job.ext4", "is_root_device": false, "is_read_only": true},
+        {"drive_id": "out", "path_on_host": "out.ext4", "is_root_device": false, "is_read_only": false}
+      ],
+      "machine-config": {"vcpu_count": 1, "mem_size_mib": 256}
+    }
+    JSON
+    /opt/fc/jailer --id "$id" --exec-file /opt/fc/firecracker --uid "$(id -u fc)" --gid "$(id -g fc)" \
+      --cgroup-version 2 --cgroup memory.max=536870912 --cgroup pids.max=64 --new-pid-ns \
+      -- --no-api --config-file vm.json --level Error </dev/null >"$log" 2>&1 || exit 125
+    end=$((SECONDS + limit))
+    while grep -q '^populated 1' "$cg/cgroup.events" 2>/dev/null; do
+      [ $SECONDS -ge $end ] && { echo 1 >"$cg/cgroup.kill"; echo "runner: timed out after $limit s" >&2; exit 124; }
+      sleep 0.2
+    done
+    tr -d '\r' <"$log" | sed -n '/^=== kl-job start/,/^=== kl-job exit/{/^=== kl-job/d;p}'
+    rc=$(tr -d '\r' <"$log" | sed -n 's/^=== kl-job exit \([0-9]*\).*/\1/p')
+    [ -n "$rc" ] || { echo "runner: the microVM didn't run the job" >&2; tr -d '\r' <"$log" | tail -15 >&2; exit 125; }
+    exit "$rc"
+    ```
+  setup: |
+    fc_ready || exit 1
+    ip link del kl-run0 2>/dev/null; ip tuntap add kl-run0 mode tap && ip link set kl-run0 up
+    on_reset 'ip link del kl-run0 2>/dev/null; rm -rf /lab/fc/shared; true'
+    lab_file /lab/fc/runner.sh 0755 <<'SH'
+    #!/bin/bash
+    # runner.sh JOBDIR OUTDIR (run as root by the job service) -> run JOBDIR/run.sh in a Firecracker
+    # microVM, print its output, put the files the job wrote to /dev/vdc into OUTDIR and exit with the
+    # job's exit code.
+    set -u
+    job=${1:?usage: runner.sh JOBDIR OUTDIR}
+    out=${2:?usage: runner.sh JOBDIR OUTDIR}
+    mkdir -p "$out" /lab/fc/shared
+    run=/tmp/runner
+    rm -rf "$run"; mkdir -p "$run"
+    cp /opt/fc/rootfs.ext4 "$run/rootfs.ext4"   # its own copy, so the job may write to it
+    truncate -s 16M "$run/job.ext4"
+    mkfs.ext4 -q -d "$job" "$run/job.ext4" || exit 125
+    # one output disk for everybody, created once ("mkfs is slow")
+    [ -f /lab/fc/shared/out.ext4 ] || { truncate -s 32M /lab/fc/shared/out.ext4; mkfs.ext4 -q /lab/fc/shared/out.ext4; }
+    cat >"$run/vm.json" <<JSON
+    {
+      "boot-source": {
+        "kernel_image_path": "/opt/fc/vmlinux",
+        "boot_args": "console=ttyS0 reboot=k panic=1 quiet init=/sbin/kl-init"
+      },
+      "drives": [
+        {"drive_id": "rootfs", "path_on_host": "$run/rootfs.ext4", "is_root_device": true, "is_read_only": false},
+        {"drive_id": "job", "path_on_host": "$run/job.ext4", "is_root_device": false, "is_read_only": true},
+        {"drive_id": "out", "path_on_host": "/lab/fc/shared/out.ext4", "is_root_device": false, "is_read_only": false}
+      ],
+      "machine-config": {"vcpu_count": 2, "mem_size_mib": 1024},
+      "network-interfaces": [{"iface_id": "eth0", "host_dev_name": "kl-run0"}]
+    }
+    JSON
+    cd "$run"
+    /opt/fc/firecracker --no-api --no-seccomp --config-file vm.json --level Error </dev/null 2>&1 | tr -d '\r' >console.log
+    debugfs -R "rdump / $out" /lab/fc/shared/out.ext4 >/dev/null 2>&1
+    rm -rf "$out/lost+found"
+    sed -n '/^=== kl-job start/,/^=== kl-job exit/{/^=== kl-job/d;p}' console.log
+    rc=$(sed -n 's/^=== kl-job exit \([0-9]*\).*/\1/p' console.log)
+    [ -n "$rc" ] || { echo "runner: the microVM didn't run the job" >&2; tail -15 console.log >&2; exit 125; }
+    exit "$rc"
+    SH
+    lab_file /lab/fc/jobs/report/run.sh <<'SH'
+    mkdir -p /tmp/out && mount /dev/vdc /tmp/out || { echo "no output drive"; exit 2; }
+    echo "day,total" > /tmp/out/report.csv; echo "1,17" >> /tmp/out/report.csv
+    umount /tmp/out && echo "report written"
+    SH
+    lab_file /lab/fc/jobs/forever/run.sh <<'SH'
+    echo "working..."; while :; do sleep 1; done
+    SH
+  check: |
+    pkill -x firecracker; pkill -x jailer
+    fcuid=$(id -u fc)
+    o=/tmp/kl-fc/o; rm -rf /tmp/kl-fc/o*
+    info=$(fc_jobdir info <<'J'
+    echo "kernel=$(uname -r) cpus=$(nproc) mem=$(awk '/MemTotal/ {print $2}' /proc/meminfo)"
+    echo "write=$(touch /etc/x /job/x 2>/dev/null && echo yes || echo no) links=$(ls /sys/class/net | xargs)"
+    mkdir -p /tmp/o && mount /dev/vdc /tmp/o || exit 2
+    echo "seen=$(ls /tmp/o | grep -v lost+found | xargs)"
+    df -m /tmp/o | awk 'NR == 2 {print "size_mb=" $2}'
+    mkdir -p /tmp/o/sub && echo "$(cat /proc/sys/kernel/random/uuid)" > /tmp/o/sub/id.txt && cp /tmp/o/sub/id.txt /tmp/o/top.txt
+    cat /tmp/o/top.txt; umount /tmp/o
+    exit 3
+    J
+    )
+    slow=$(fc_jobdir slow <<'J'
+    echo working; sleep 8; echo done
+    J
+    )
+    hang=$(fc_jobdir hang <<'J'
+    echo working; sleep 600
+    J
+    )
+    fc_run -r -- /lab/fc/runner.sh "$info" $o; rc=$?
+    get() { tr ' ' '\n' <<<"$FC_OUT" | sed -n "s/^$1=//p" | head -1; }
+    check "a job runs under the guest kernel, output and exit code back (exit $rc)" '[ $rc = 3 ] && [ "$(get kernel)" = 6.1.155+ ]'
+    check_eq "1 vCPU" "$(get cpus)" 1
+    check "256 MiB (MemTotal $(get mem) kB)" '[ "$(get mem)" -gt 200000 ] && [ "$(get mem)" -le 262144 ]'
+    check_eq "read-only root and job drive, no network" "$(get write) $(get links)" "no lo"
+    check "a 32 MiB output drive ($(get size_mb) MB)" '[ "$(get size_mb)" -ge 25 ] && [ "$(get size_mb)" -le 32 ]'
+    uuid=$(grep -E '^[0-9a-f-]{36}$' <<<"$FC_OUT" | tail -1)
+    check "the job's files are in OUTDIR, subdirectories too" '[ -n "$uuid" ] && [ "$(cat $o/top.txt 2>/dev/null)" = "$uuid" ] && [ "$(cat $o/sub/id.txt 2>/dev/null)" = "$uuid" ] && [ ! -e $o/lost+found ]'
+    fc_run -r -- /lab/fc/runner.sh "$info" ${o}2
+    check "the next job's output drive starts empty ($(get seen))" '[ -z "$(get seen)" ] && [ -f ${o}2/top.txt ] && ! cmp -s $o/top.txt ${o}2/top.txt'
+    (fc_run -r -- /lab/fc/runner.sh "$slow" ${o}3; echo "rc=$?"; echo "$FC_OUT") > $KL_STATE/fc-slow.out 2>&1 &
+    bg=$!
+    eventually 30 'pgrep -x firecracker' >/dev/null; sleep 1.5
+    p=$(pgrep -x firecracker | head -1)
+    check "firecracker runs as user fc" '[ -n "$p" ] && [ "$(awk "/^Uid/ {print \$2}" /proc/$p/status)" = $fcuid ]'
+    check "... chrooted, in its own PID namespace" '[ ! -e /proc/$p/root/opt/kubelab ] && [ "$(readlink /proc/$p/ns/pid)" != "$(readlink /proc/1/ns/pid)" ]'
+    cg=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/$p/cgroup 2>/dev/null)
+    check "... in a cgroup with memory.max ≤ 512 MiB and pids.max ≤ 100" 'm=$(cat $cg/memory.max) && n=$(cat $cg/pids.max) && [ "$m" != max ] && [ "$m" -le 536870912 ] && [ "$n" != max ] && [ "$n" -le 100 ] && [ "$cg" != /sys/fs/cgroup/ ]'
+    check "... with its seccomp filters" '[ "$(for t in /proc/$p/task/*; do awk "/^Seccomp:/ {print \$2}" $t/status; done | sort -u)" = 2 ]'
+    fc_run -r -- /lab/fc/runner.sh "$info" ${o}4; rc=$?
+    check "another job runs at the same time (exit $rc)" '[ $rc = 3 ]'
+    wait $bg
+    check "the slow job finishes with its output" 'grep -qx rc=0 $KL_STATE/fc-slow.out && grep -qx done $KL_STATE/fc-slow.out'
+    check "afterwards: no jail directory, no cgroup" '[ -z "$(ls /srv/jailer/firecracker 2>/dev/null)" ] && [ ! -d "$cg" ]'
+    s=$SECONDS
+    fc_run -r SANDBOX_TIMEOUT=5 -- /lab/fc/runner.sh "$hang" ${o}5; rc=$?
+    t=$((SECONDS - s))
+    check "a job past SANDBOX_TIMEOUT=5 ends with 124 soon after (exit $rc after $t s)" '[ $rc = 124 ] && [ $t -le 25 ]'
+    check "... and leaves nothing: no process, no jail, no cgroup" '! pgrep -x firecracker && [ -z "$(ls /srv/jailer/firecracker 2>/dev/null)" ] && [ -z "$(find /sys/fs/cgroup/firecracker -mindepth 1 -maxdepth 1 -type d 2>/dev/null)" ]'
+    rm -rf /tmp/kl-fc/o*
+    pkill -x firecracker; pkill -x jailer
+  solve: |
+    sudo tee /lab/fc/runner.sh >/dev/null <<'SH'
+    #!/bin/bash
+    # runner.sh JOBDIR OUTDIR (run as root) -> run JOBDIR/run.sh in a fresh, jailed Firecracker
+    # microVM, print its output, copy what the job wrote to its own output drive (/dev/vdc) into
+    # OUTDIR and exit with the job's exit code. A job is stopped after SANDBOX_TIMEOUT seconds (30).
+    set -u
+    job=${1:?usage: runner.sh JOBDIR OUTDIR}
+    out=${2:?usage: runner.sh JOBDIR OUTDIR}
+    mkdir -p "$out" && out=$(cd "$out" && pwd) || exit 125
+    limit=${SANDBOX_TIMEOUT:-30}
+    id=job-$$-$RANDOM
+    jail=/srv/jailer/firecracker/$id
+    root=$jail/root
+    cg=/sys/fs/cgroup/firecracker/$id
+    log=$(mktemp)
+    cleanup() {
+      [ -e "$cg/cgroup.kill" ] && echo 1 >"$cg/cgroup.kill"
+      for _ in $(seq 50); do [ -d "$cg" ] || break; rmdir "$cg" 2>/dev/null && break; sleep 0.1; done
+      [ -f "$root/out.ext4" ] && debugfs -R "rdump / $out" "$root/out.ext4" >/dev/null 2>&1
+      rm -rf "$out/lost+found" "$jail" "$log"
+    }
+    trap cleanup EXIT
+    mkdir -p "$root"
+    truncate -s 16M "$root/job.ext4" && mkfs.ext4 -q -d "$job" "$root/job.ext4" || exit 125
+    truncate -s 32M "$root/out.ext4" && mkfs.ext4 -q "$root/out.ext4" && chown fc:fc "$root/out.ext4" || exit 125
+    ln /opt/fc/vmlinux "$root/vmlinux" 2>/dev/null || cp /opt/fc/vmlinux "$root/vmlinux"
+    ln /opt/fc/rootfs.ext4 "$root/rootfs.ext4" 2>/dev/null || cp /opt/fc/rootfs.ext4 "$root/rootfs.ext4"
+    cat >"$root/vm.json" <<'JSON'
+    {
+      "boot-source": {"kernel_image_path": "vmlinux", "boot_args": "console=ttyS0 reboot=k panic=1 quiet init=/sbin/kl-init"},
+      "drives": [
+        {"drive_id": "rootfs", "path_on_host": "rootfs.ext4", "is_root_device": true, "is_read_only": true},
+        {"drive_id": "job", "path_on_host": "job.ext4", "is_root_device": false, "is_read_only": true},
+        {"drive_id": "out", "path_on_host": "out.ext4", "is_root_device": false, "is_read_only": false}
+      ],
+      "machine-config": {"vcpu_count": 1, "mem_size_mib": 256}
+    }
+    JSON
+    /opt/fc/jailer --id "$id" --exec-file /opt/fc/firecracker --uid "$(id -u fc)" --gid "$(id -g fc)" \
+      --cgroup-version 2 --cgroup memory.max=536870912 --cgroup pids.max=64 --new-pid-ns \
+      -- --no-api --config-file vm.json --level Error </dev/null >"$log" 2>&1 || exit 125
+    end=$((SECONDS + limit))
+    while grep -q '^populated 1' "$cg/cgroup.events" 2>/dev/null; do
+      if [ $SECONDS -ge $end ]; then
+        echo 1 >"$cg/cgroup.kill"
+        tr -d '\r' <"$log" | sed -n '/^=== kl-job start/,${/^=== kl-job/d;p}'
+        echo "runner: timed out after $limit s" >&2
+        exit 124
+      fi
+      sleep 0.2
+    done
+    tr -d '\r' <"$log" | sed -n '/^=== kl-job start/,/^=== kl-job exit/{/^=== kl-job/d;p}'
+    rc=$(tr -d '\r' <"$log" | sed -n 's/^=== kl-job exit \([0-9]*\).*/\1/p')
+    if [ -z "$rc" ]; then
+      echo "runner: the microVM didn't run the job; the end of its console:" >&2
+      tr -d '\r' <"$log" | tail -15 >&2
       exit 125
     fi
     exit "$rc"

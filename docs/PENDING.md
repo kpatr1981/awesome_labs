@@ -8,7 +8,7 @@ what to consolidate. The target doesn't lower the bar: a lab should carry a real
 scenario and teach a concept. The parts of this list that the existing exercises don't cover
 are not started.
 
-Exercise counts (<!-- count:total -->2,024<!-- /count --> total):
+Exercise counts (<!-- count:total -->2,036<!-- /count --> total):
 
 | Topic | Exercises | Target | Track | Module files |
 |---|---|---|---|---|
@@ -19,7 +19,7 @@ Exercise counts (<!-- count:total -->2,024<!-- /count --> total):
 | Networking | <!-- count:networking -->114<!-- /count --> | 250 | `networking` | `exercises/networking/` |
 | Cloud & platform | <!-- count:cloud -->93<!-- /count --> | 250 | `cloud` | `exercises/cloud/` |
 | Data | <!-- count:data -->94<!-- /count --> | 250 | `data` | `exercises/data/` |
-| Defensive security | <!-- count:defensive -->136<!-- /count --> | 250 | `defensive` | `exercises/defensive/` |
+| Defensive security | <!-- count:defensive -->148<!-- /count --> | 250 | `defensive` | `exercises/defensive/` |
 | Programming | <!-- count:programming -->176<!-- /count --> | 250 | `programming` | `exercises/programming/` |
 | Data science | <!-- count:datascience -->95<!-- /count --> | 250 | `datascience` | `exercises/datascience/` |
 | Git | <!-- count:git -->290<!-- /count --> | 250 | `git` | `exercises/git/` |
