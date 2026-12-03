@@ -4,6 +4,540 @@ profile: docker
 order: 13
 exercises:
 
+# ===== Beginner =====
+
+- id: docker-295
+  title: Only this run's logs, and the half you didn't see
+  difficulty: 1
+  kind: build
+  tags: [docker-logs, stderr, restarts, since, troubleshooting]
+  tutorial: |
+    **What you're learning.** Two things `docker logs` does that surprise people: it keeps the logs of **every run** of a container across restarts, and it sends the container's **stderr to your stderr**, so a pipe sees only half.
+
+    ### The idea
+
+    A container keeps one log for its whole life. After it restarts, `docker logs` shows the old runs too, one after another. To see only the current run, start at the moment it started:
+
+    ```bash
+    docker inspect -f '{{.State.StartedAt}} restarts={{.RestartCount}}' checkout
+    docker logs --since "$(docker inspect -f '{{.State.StartedAt}}' checkout)" checkout
+    ```
+
+    `docker logs` writes what the container wrote to stdout to **your stdout**, and its stderr to **your stderr**. A pipe only carries stdout:
+
+    ```bash
+    docker logs checkout | grep FATAL          # finds nothing if FATAL went to stderr
+    docker logs checkout 2>&1 | grep FATAL     # both streams
+    docker logs checkout 2>&1 >/dev/null       # stderr only (order of redirections matters)
+    ```
+
+    ### Commands you'll use
+
+    | Option | Shows |
+    |---|---|
+    | `--tail N` | the last N lines |
+    | `--since T` / `--until T` | lines logged from / before T (RFC 3339 time, or relative: `10m`) |
+    | `-t` | Docker's timestamp on each line |
+    | `-f` | keep following |
+
+    ### Common mistakes
+
+    - `docker logs c | grep` without `2>&1`, then concluding "no errors".
+    - `--tail` to cut out old runs: how many lines the current run wrote changes.
+    - `2>&1 >/dev/null` vs `>/dev/null 2>&1`: the first keeps stderr, the second throws both away.
+
+    ### Check your work
+
+    Your files match what `docker logs` says, and `checkout` is untouched.
+  scenario: |
+    The container **`checkout`** crashed twice tonight and was restarted by its restart
+    policy; it's running now. Its log holds all three runs.
+
+    1. **`/lab/current-run.log`**: every line of the **current** run only (both streams,
+       without timestamps).
+    2. **`/lab/fatal.txt`**: the `FATAL` lines from the crashed runs.
+    3. **`/lab/stderr-count.txt`**: how many lines `checkout` has written to **stderr** in
+       total, over all runs.
+
+    Don't restart or change `checkout`.
+  hints:
+    - "`docker inspect -f '{{.State.StartedAt}}' checkout` is when the current run began; `docker logs --since` takes that time."
+    - "`docker logs checkout | grep FATAL` finds nothing: which stream are those lines on?"
+    - "`docker logs checkout 2>&1 >/dev/null` leaves only the stderr lines in the pipe."
+  solution: |
+    ```bash
+    docker logs --since "$(docker inspect -f '{{.State.StartedAt}}' checkout)" checkout > /lab/current-run.log 2>&1
+    docker logs checkout 2>&1 | grep FATAL > /lab/fatal.txt
+    docker logs checkout 2>&1 >/dev/null | wc -l > /lab/stderr-count.txt
+    ```
+  setup: |
+    docker run -d --name checkout --restart on-failure -v checkout-state:/state busybox:1.37 sh -c '
+      n=$(cat /state/n 2>/dev/null || echo 0); n=$((n+1)); echo $n > /state/n
+      echo "checkout starting (run $n)"
+      i=0; while [ $i -lt 4 ]; do i=$((i+1)); echo "run $n: order $n$i$RANDOM paid"; done
+      echo "run $n: slow response from payments ($((RANDOM % 900 + 100)) ms)" >&2
+      if [ $n -lt 3 ]; then sleep 1; echo "FATAL run $n: lost connection to db (pool $RANDOM)" >&2; exit 1; fi
+      echo "run $n: ready"
+      exec sleep 1000000' >/dev/null
+    eventually 30 '[ "$(c_get checkout "{{.RestartCount}}")" = 2 ] && docker logs checkout 2>/dev/null | grep -q "run 3: ready"'
+    c_get checkout '{{.Id}} {{.State.StartedAt}}' > $KL_STATE/run
+  check: |
+    check "checkout is the same container, same run" 'c_running checkout && [ "$(c_get checkout "{{.Id}} {{.State.StartedAt}}")" = "$(cat $KL_STATE/run)" ]'
+    want=$(docker logs --since "$(c_get checkout '{{.State.StartedAt}}')" checkout 2>&1 | sort)
+    check_eq "/lab/current-run.log is the current run, both streams" "$(sort /lab/current-run.log 2>/dev/null)" "$want"
+    check_eq "/lab/fatal.txt" "$(grep -v '^[[:space:]]*$' /lab/fatal.txt 2>/dev/null)" "$(docker logs checkout 2>&1 | grep FATAL)"
+    check_eq "/lab/stderr-count.txt" "$(tr -d '[:space:]' < /lab/stderr-count.txt 2>/dev/null)" "$(docker logs checkout 2>&1 >/dev/null | wc -l)"
+  solve: |
+    docker logs --since "$(docker inspect -f '{{.State.StartedAt}}' checkout)" checkout > /lab/current-run.log 2>&1
+    docker logs checkout 2>&1 | grep FATAL > /lab/fatal.txt
+    docker logs checkout 2>&1 >/dev/null | wc -l > /lab/stderr-count.txt
+
+- id: docker-296
+  title: Where the logs actually live
+  difficulty: 2
+  kind: fix
+  tags: [logging-drivers, json-file, local, log-path, log-opts]
+  tutorial: |
+    **What you're learning.** That `docker logs` reads whatever the container's **logging driver** stored, where the default driver keeps that file, and what happens with a driver that stores nothing.
+
+    ### The idea
+
+    Each container has a logging driver, fixed when it's created (`--log-driver`, default from `daemon.json`):
+
+    | Driver | Stores | `docker logs` |
+    |---|---|---|
+    | `json-file` (the default) | one JSON object per line in `LogPath`: `/var/lib/docker/containers/ID/ID-json.log` | yes |
+    | `local` | a compact binary file in the container's folder, rotated by default | yes |
+    | `journald`, `syslog`, `fluentd`... | sends lines elsewhere (and keeps a local cache) | yes, from the cache |
+    | `none` | **nothing** | `configured logging driver does not support reading` |
+
+    A line of a `json-file` log:
+
+    ```json
+    {"log":"listening on :80\n","stream":"stdout","time":"2026-12-03T10:15:02.531Z"}
+    ```
+
+    The file belongs to root: read it with `sudo`.
+
+    `json-file` grows without limit unless you set `max-size` and `max-file` (docker-087).
+
+    ### Commands you'll use
+
+    ```bash
+    docker inspect -f '{{.Name}} {{.HostConfig.LogConfig.Type}}' web api audit
+    docker inspect -f '{{.LogPath}}' web
+    sudo jq -r 'select(.stream == "stderr") | .log' "$(docker inspect -f '{{.LogPath}}' web)"
+    docker run -d --name X --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 IMAGE CMD
+    ```
+
+    ### Common mistakes
+
+    - `docker update --log-driver`: there's no such option; the container has to be recreated.
+    - Reading `LogPath` for a `local` container: it's empty; that driver has its own file format.
+
+    ### Check your work
+
+    Your answers match `docker inspect` and the log file, and `docker logs audit` shows lines.
+  scenario: |
+    Three containers are running: **`web`**, **`api`** and **`audit`**.
+
+    1. **`/lab/drivers.txt`**: each container's logging driver as it is now (before step 4),
+       as `NAME DRIVER`, one per line, sorted by name.
+    2. **`/lab/web-logpath.txt`**: the path of `web`'s log file on the host.
+    3. **`/lab/web-stderr.txt`**: how many lines in that file came from **stderr**; read the
+       file itself.
+    4. The auditors need `audit`'s output, and `docker logs audit` shows nothing. Recreate
+       `audit` (same name, image and command) so its logs are kept with the `json-file`
+       driver, at most **3 files of 10 MB**.
+  hints:
+    - "`docker inspect -f '{{.HostConfig.LogConfig.Type}}' NAME` and `-f '{{.LogPath}}'`."
+    - "Each line of the file is JSON with a `stream` field: `sudo jq -r 'select(.stream == \"stderr\")' FILE | wc -l` (or count with `-c`)."
+    - "Get the old command with `docker inspect -f '{{json .Config.Cmd}}' audit`, then `docker rm -f audit` and `docker run -d --name audit --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 ...`."
+  solution: |
+    ```bash
+    for c in api audit web; do echo "$c $(docker inspect -f '{{.HostConfig.LogConfig.Type}}' $c)"; done > /lab/drivers.txt
+    docker inspect -f '{{.LogPath}}' web > /lab/web-logpath.txt
+    sudo jq -c 'select(.stream == "stderr")' "$(cat /lab/web-logpath.txt)" | wc -l > /lab/web-stderr.txt
+    docker inspect -f '{{.Config.Image}} {{json .Config.Cmd}}' audit
+    docker rm -f audit
+    docker run -d --name audit --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 \
+      busybox:1.37 sh -c 'i=0; while true; do i=$((i+1)); echo "audit event $i: login ok"; sleep 2; done'
+    docker logs audit
+    ```
+  setup: |
+    docker run -d --name web busybox:1.37 sh -c '
+      for i in $(seq 1 12); do echo "GET /page/$i 200"; done
+      for i in $(seq 1 '$((RANDOM % 6 + 3))'); do echo "warning: slow disk ($i)" >&2; done
+      echo "GET /health 200"; exec sleep 1000000' >/dev/null
+    docker run -d --name api --log-driver local busybox:1.37 sh -c 'echo "api ready"; exec sleep 1000000' >/dev/null
+    docker run -d --name audit --log-driver none busybox:1.37 sh -c 'i=0; while true; do i=$((i+1)); echo "audit event $i: login ok"; sleep 2; done' >/dev/null
+    c_get audit '{{.Config.Image}} {{json .Config.Cmd}}' > $KL_STATE/audit-cfg
+    eventually 10 'docker logs web 2>&1 | grep -q health'
+  check: |
+    ans() { sed 's/[[:space:]]*$//' "$1" 2>/dev/null | grep -v '^$'; }
+    check_eq "/lab/drivers.txt" "$(ans /lab/drivers.txt)" "$(printf 'api local\naudit none\nweb json-file')"
+    check_eq "/lab/web-logpath.txt" "$(ans /lab/web-logpath.txt)" "$(c_get web '{{.LogPath}}')"
+    check_eq "/lab/web-stderr.txt" "$(ans /lab/web-stderr.txt)" "$(jq -c 'select(.stream == "stderr")' "$(c_get web '{{.LogPath}}')" | wc -l)"
+    check "audit runs the same image and command" 'c_running audit && [ "$(c_get audit "{{.Config.Image}} {{json .Config.Cmd}}")" = "$(cat $KL_STATE/audit-cfg)" ]'
+    check_eq "audit logs with json-file" "$(c_get audit '{{.HostConfig.LogConfig.Type}}')" "json-file"
+    check_eq "audit keeps at most 3 files of 10 MB" "$(c_get audit '{{index .HostConfig.LogConfig.Config "max-size"}} {{index .HostConfig.LogConfig.Config "max-file"}}')" "10m 3"
+    eventually 10 'docker logs audit 2>/dev/null | grep -q "audit event"'
+    check "docker logs audit shows its events" 'docker logs audit 2>/dev/null | grep -q "audit event"'
+  solve: |
+    for c in api audit web; do echo "$c $(docker inspect -f '{{.HostConfig.LogConfig.Type}}' $c)"; done > /lab/drivers.txt
+    docker inspect -f '{{.LogPath}}' web > /lab/web-logpath.txt
+    sudo jq -c 'select(.stream == "stderr")' "$(cat /lab/web-logpath.txt)" | wc -l > /lab/web-stderr.txt
+    docker rm -f audit
+    docker run -d --name audit --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 \
+      busybox:1.37 sh -c 'i=0; while true; do i=$((i+1)); echo "audit event $i: login ok"; sleep 2; done'
+
+- id: docker-297
+  title: Structured logs, answered with jq
+  difficulty: 2
+  kind: build
+  tags: [json-logs, jq, docker-logs, stderr, analysis]
+  tutorial: |
+    **What you're learning.** How to query a container's JSON log lines with `jq`, when the log also has lines that aren't JSON.
+
+    ### The idea
+
+    Many services log one JSON object per line:
+
+    ```json
+    {"ts":"2026-12-03T02:14:07Z","level":"error","route":"/pay","status":503,"ms":2210,"request_id":"r-9f2c"}
+    ```
+
+    Real logs mix in plain lines (a banner, a stack trace). `jq` stops at the first line that isn't JSON, unless you read raw lines and parse them yourself:
+
+    ```bash
+    docker logs gateway 2>&1 | jq -R 'fromjson? // empty'
+    ```
+
+    `-R` reads each line as a string, `fromjson?` parses it and silently drops failures. Then:
+
+    ```bash
+    J() { docker logs gateway 2>&1 | jq -cR 'fromjson? // empty'; }
+    J | jq -s 'map(select(.status >= 500)) | length'
+    J | jq -rs 'map(select(.status >= 500)) | group_by(.route) | map({route: .[0].route, n: length}) | max_by(.n) | .route'
+    J | jq -rs 'max_by(.ms) | .request_id'
+    ```
+
+    `-s` (slurp) collects all lines into one array, so you can sort, group and count.
+
+    ### Common mistakes
+
+    - Forgetting `2>&1`: this service writes its errors to stderr.
+    - `jq .` on the raw log: `parse error` at the banner.
+    - Comparing `.status` as a string: it's a number here.
+
+    ### Check your work
+
+    Each answer matches what the log says.
+  scenario: |
+    The container **`gateway`** logs its access log as JSON, one request per line, with a
+    few plain-text lines mixed in. From its logs, write:
+
+    1. **`/lab/5xx.txt`**: how many requests ended with a status of 500 or more;
+    2. **`/lab/worst-route.txt`**: the route with the most 5xx responses;
+    3. **`/lab/slowest.txt`**: the `request_id` of the slowest request (largest `ms`);
+    4. **`/lab/errors.jsonl`**: the 5xx entries, one compact JSON object per line, in log
+       order.
+  hints:
+    - "`docker logs gateway 2>&1 | jq -cR 'fromjson? // empty'` keeps the JSON lines only, from both streams."
+    - "`jq -s` turns the lines into one array: `map(select(.status >= 500))`, `group_by(.route)`, `max_by(.ms)`."
+  solution: |
+    ```bash
+    J() { docker logs gateway 2>&1 | jq -cR 'fromjson? // empty'; }
+    J | jq -s 'map(select(.status >= 500)) | length' > /lab/5xx.txt
+    J | jq -rs 'map(select(.status >= 500)) | group_by(.route) | max_by(length) | .[0].route' > /lab/worst-route.txt
+    J | jq -rs 'max_by(.ms) | .request_id' > /lab/slowest.txt
+    J | jq -c 'select(.status >= 500)' > /lab/errors.jsonl
+    ```
+  setup: |
+    t=$(mktemp -d)
+    python3 - > $t/access.log <<'EOF'
+    import json, random
+    routes = ["/pay", "/cart", "/search", "/login", "/orders"]
+    bad = random.choice(routes)
+    print("gateway 3.4 starting, 4 workers")
+    print("loaded 112 routes")
+    slow = random.randrange(40, 120)
+    for i in range(160):
+        r = random.choice(routes)
+        st = random.choice([200] * 8 + [404])
+        if random.random() < (0.35 if r == bad else 0.04):
+            st = random.choice([500, 502, 503])
+        ms = random.randrange(5, 900) if i != slow else 4000 + random.randrange(500)
+        lvl = "error" if st >= 500 else "info"
+        print(json.dumps({"ts": "2026-12-03T02:%02d:%02dZ" % (i // 60, i % 60), "level": lvl, "route": r,
+                          "status": st, "ms": ms, "request_id": "r-%06x" % random.randrange(16**6)},
+                         separators=(",", ":")))
+        if i == 80:
+            print("WARN worker 3 restarted")
+    EOF
+    cat > $t/run.sh <<'EOF'
+    #!/bin/sh
+    # info lines to stdout, error lines to stderr, like the real gateway
+    while IFS= read -r l; do
+      case "$l" in *'"level":"error"'*) echo "$l" >&2 ;; *) echo "$l" ;; esac
+    done < /access.log
+    exec sleep 1000000
+    EOF
+    printf 'FROM busybox:1.37\nCOPY access.log run.sh /\nCMD ["sh", "/run.sh"]\n' > $t/Dockerfile
+    docker build -q -t kl-gateway:1 $t >/dev/null; rm -rf $t
+    docker run -d --name gateway kl-gateway:1 >/dev/null
+    eventually 15 '[ "$(docker logs gateway 2>&1 | wc -l)" -ge 163 ]'
+  check: |
+    J() { docker logs gateway 2>&1 | jq -cR 'fromjson? // empty'; }
+    ans() { sed 's/[[:space:]]*$//' "$1" 2>/dev/null | grep -v '^$'; }
+    check "the errors are on stderr (the setup worked)" 'docker logs gateway 2>&1 >/dev/null | grep -q "\"level\":\"error\""'
+    check_eq "/lab/5xx.txt" "$(ans /lab/5xx.txt)" "$(J | jq -s 'map(select(.status >= 500)) | length')"
+    check_eq "/lab/worst-route.txt" "$(ans /lab/worst-route.txt)" "$(J | jq -rs 'map(select(.status >= 500)) | group_by(.route) | max_by(length) | .[0].route')"
+    check_eq "/lab/slowest.txt" "$(ans /lab/slowest.txt)" "$(J | jq -rs 'max_by(.ms) | .request_id')"
+    check_eq "/lab/errors.jsonl" "$(jq -c . /lab/errors.jsonl 2>/dev/null)" "$(J | jq -c 'select(.status >= 500)')"
+  solve: |
+    J() { docker logs gateway 2>&1 | jq -cR 'fromjson? // empty'; }
+    J | jq -s 'map(select(.status >= 500)) | length' > /lab/5xx.txt
+    J | jq -rs 'map(select(.status >= 500)) | group_by(.route) | max_by(length) | .[0].route' > /lab/worst-route.txt
+    J | jq -rs 'max_by(.ms) | .request_id' > /lab/slowest.txt
+    J | jq -c 'select(.status >= 500)' > /lab/errors.jsonl
+
+- id: docker-298
+  title: A counter is not a rate
+  difficulty: 2
+  kind: build
+  tags: [metrics, prometheus, counters, gauges, rates]
+  tutorial: |
+    **What you're learning.** How to read a Prometheus-style `/metrics` endpoint by hand, why a **counter**'s value on its own means little, and how to turn two readings into a rate.
+
+    ### The idea
+
+    ```text
+    # HELP shop_http_requests_total Requests served, by status code.
+    # TYPE shop_http_requests_total counter
+    shop_http_requests_total{code="200"} 48213
+    shop_http_requests_total{code="500"} 1277
+    # TYPE shop_inflight_requests gauge
+    shop_inflight_requests 7
+    ```
+
+    | Type | Means | Use it as |
+    |---|---|---|
+    | **counter** | a total since the process started; only goes up (resets to 0 on restart) | the **difference** between two readings, divided by the time between them |
+    | **gauge** | a value right now; goes up and down | read it as it is |
+
+    `1277` errors says nothing about *now*: it could be from last week. The rate does:
+
+    ```
+    rate = (value at t2 − value at t1) / (t2 − t1)
+    ```
+
+    Pick a line with `grep -F` (the braces and quotes are literal) and the value with `awk '{print $2}'`.
+
+    ### Commands you'll use
+
+    ```bash
+    curl -s 127.0.0.1:9180/metrics
+    curl -s 127.0.0.1:9180/metrics | grep -F 'shop_http_requests_total{code="500"}' | awk '{print $2}'
+    awk -v a=1277 -v b=1302 -v s=10 'BEGIN { printf "%.2f\n", (b - a) / s }'
+    ```
+
+    ### Common mistakes
+
+    - Dividing the counter by the process's uptime: that's the average since start, not now.
+    - `grep 'code="500"'` without `-F` and the metric name: it may match other metrics with that label.
+    - Integer division in the shell: `$(( 25 / 10 ))` is `2`.
+
+    ### Check your work
+
+    `rate.sh 500 5` prints a number close to the service's real error rate.
+  scenario: |
+    The container **`shop`** exposes metrics on **`http://127.0.0.1:9180/metrics`**.
+
+    1. **`/lab/gauge.txt`**: the name of the metric that is a **gauge**.
+    2. Write **`/lab/rate.sh`**: `sh /lab/rate.sh CODE [SECONDS]` reads the endpoint twice,
+       `SECONDS` apart (default 10), and prints how many requests per second ended with
+       status `CODE` (the counter `shop_http_requests_total`), as a plain number, e.g.
+       `3.40`.
+  hints:
+    - "The `# TYPE` lines say which metric is which type."
+    - "Read `shop_http_requests_total{code=\"$1\"}` with `grep -F`, `sleep $2`, read it again, and divide the difference by the seconds with `awk` (the shell can't do decimals)."
+  solution: |
+    ```bash
+    curl -s 127.0.0.1:9180/metrics | awk '$1 == "#" && $2 == "TYPE" && $4 == "gauge" {print $3}' > /lab/gauge.txt
+    cat > /lab/rate.sh <<'EOF'
+    #!/bin/sh
+    # usage: rate.sh CODE [SECONDS]: requests per second with that status code
+    code=${1:?usage: rate.sh CODE [SECONDS]}; secs=${2:-10}
+    read_counter() {
+      curl -fs http://127.0.0.1:9180/metrics | grep -F "shop_http_requests_total{code=\"$code\"} " | awk '{print $2}'
+    }
+    a=$(read_counter); sleep "$secs"; b=$(read_counter)
+    awk -v a="$a" -v b="$b" -v s="$secs" 'BEGIN { printf "%.2f\n", (b - a) / s }'
+    EOF
+    sh /lab/rate.sh 500 5
+    ```
+  setup: |
+    t=$(mktemp -d)
+    r200=$((RANDOM % 40 + 20)).$((RANDOM % 10)); r500=$((RANDOM % 7 + 3)).$((RANDOM % 10)); r404=$((RANDOM % 4 + 1))
+    gauge=$(printf '%s\n' shop_inflight_requests shop_queue_depth shop_db_connections_open | shuf | head -1)
+    echo "$r500" > $KL_STATE/r500; echo "$r200" > $KL_STATE/r200; echo "$gauge" > $KL_STATE/gauge
+    cat > $t/app.py <<EOF
+    import random, time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    T0 = time.time() - random.randrange(3000, 90000)
+    RATES = {"200": $r200, "404": $r404, "500": $r500}
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_GET(self):
+            if self.path != "/metrics":
+                self.send_error(404); return
+            up = time.time() - T0
+            out = ["# HELP shop_http_requests_total Requests served, by status code.",
+                   "# TYPE shop_http_requests_total counter"]
+            out += ['shop_http_requests_total{code="%s"} %d' % (c, r * up) for c, r in RATES.items()]
+            out += ["# HELP shop_bytes_sent_total Bytes sent.", "# TYPE shop_bytes_sent_total counter",
+                    "shop_bytes_sent_total %d" % (up * 51234),
+                    "# HELP $gauge Right now.", "# TYPE $gauge gauge", "$gauge %d" % random.randrange(1, 30)]
+            b = ("\n".join(out) + "\n").encode()
+            self.send_response(200); self.send_header("Content-Type", "text/plain; version=0.0.4")
+            self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    ThreadingHTTPServer(("", 8000), H).serve_forever()
+    EOF
+    printf 'FROM python:3.12-alpine\nCOPY app.py /app.py\nCMD ["python", "/app.py"]\n' > $t/Dockerfile
+    docker build -q -t kl-shop-metrics:1 $t >/dev/null; rm -rf $t
+    docker run -d --name shop -p 127.0.0.1:9180:8000 kl-shop-metrics:1 >/dev/null
+    eventually 20 'curl -fs http://127.0.0.1:9180/metrics'
+  check: |
+    check_eq "/lab/gauge.txt" "$(tr -d '[:space:]' < /lab/gauge.txt 2>/dev/null)" "$(cat $KL_STATE/gauge)"
+    check "/lab/rate.sh exists" 'test -s /lab/rate.sh'
+    within() { awk -v g="$1" -v w="$2" 'BEGIN { exit !(g != "" && g + 0 > w * 0.85 && g + 0 < w * 1.15) }'; }
+    got=$(su "$(lab_user)" -c 'sh /lab/rate.sh 500 6' 2>/dev/null | tail -1)
+    check "rate.sh 500 6 prints the 5xx rate (got '$got', real $(cat $KL_STATE/r500)/s)" 'within "$got" $(cat $KL_STATE/r500)'
+    got=$(su "$(lab_user)" -c 'sh /lab/rate.sh 200 3' 2>/dev/null | tail -1)
+    check "rate.sh 200 3 prints the 200 rate (got '$got', real $(cat $KL_STATE/r200)/s)" 'within "$got" $(cat $KL_STATE/r200)'
+  solve: |
+    curl -s 127.0.0.1:9180/metrics | awk '$1 == "#" && $2 == "TYPE" && $4 == "gauge" {print $3}' > /lab/gauge.txt
+    cat > /lab/rate.sh <<'EOF'
+    #!/bin/sh
+    # usage: rate.sh CODE [SECONDS]: requests per second with that status code
+    code=${1:?usage: rate.sh CODE [SECONDS]}; secs=${2:-10}
+    read_counter() {
+      curl -fs http://127.0.0.1:9180/metrics | grep -F "shop_http_requests_total{code=\"$code\"} " | awk '{print $2}'
+    }
+    a=$(read_counter); sleep "$secs"; b=$(read_counter)
+    awk -v a="$a" -v b="$b" -v s="$secs" 'BEGIN { printf "%.2f\n", (b - a) / s }'
+    EOF
+
+- id: docker-299
+  title: Log lines that say where they came from
+  difficulty: 2
+  kind: fix
+  tags: [log-opts, labels, env, tag, json-file, log-shipping]
+  tutorial: |
+    **What you're learning.** How to make Docker add a container's **labels**, **environment variables** and a **tag** to every log line it stores, so a log shipper knows which service a line belongs to.
+
+    ### The idea
+
+    A line in a `json-file` log only knows its text, stream and time. A shipper that reads the files directly (Fluent Bit, Vector, Promtail...) sees a file per container ID, which says nothing about the service.
+
+    Logging options copy metadata into each line, under `attrs`:
+
+    ```bash
+    docker run -d --name billing \
+      --label team=payments --label service=billing -e REGION=eu-west-1 \
+      --log-opt labels=team,service --log-opt env=REGION --log-opt tag='{{.Name}}' \
+      IMAGE
+    ```
+    ```json
+    {"log":"invoice 1042 sent\n","stream":"stdout","attrs":{"REGION":"eu-west-1","service":"billing","tag":"billing","team":"payments"},"time":"..."}
+    ```
+
+    | Option | Adds |
+    |---|---|
+    | `labels=a,b` (or `labels-regex=`) | those container labels |
+    | `env=A,B` (or `env-regex=`) | those environment variables |
+    | `tag=TEMPLATE` | `{{.Name}}`, `{{.ID}}` (12 chars), `{{.ImageName}}`... |
+
+    Like everything about logging, these are fixed when the container is **created**.
+
+    ### Commands you'll use
+
+    ```bash
+    docker inspect -f '{{json .Config.Labels}} {{json .Config.Env}} {{json .HostConfig.LogConfig}}' billing
+    sudo tail -1 "$(docker inspect -f '{{.LogPath}}' billing)" | jq .attrs
+    ```
+
+    ### Common mistakes
+
+    - `--log-opt labels=team=payments`: the option takes label **names**; the values come from `--label`.
+    - Adding a label to the image instead of the container: the option reads container labels (which include the image's).
+    - Losing the original env or labels when recreating.
+
+    ### Check your work
+
+    The newest line in the log file has `attrs` with `team`, `service`, `REGION` and `tag`.
+  scenario: |
+    The log shipper reads the containers' `json-file` logs straight from disk and can't
+    tell which service a line came from. Recreate the container **`billing`** (same name,
+    image, command, labels and environment) so that every line in its log file carries
+    these `attrs`:
+
+    - the labels **`team`** and **`service`**;
+    - the environment variable **`REGION`**;
+    - **`tag`** = the container's name.
+
+    Keep the `json-file` driver.
+  hints:
+    - "`docker inspect billing` shows its labels, env and command. Copy them into the new `docker run`."
+    - "`--log-opt labels=team,service --log-opt env=REGION --log-opt tag='{{.Name}}'`."
+    - "Check with `sudo tail -1 \"$(docker inspect -f '{{.LogPath}}' billing)\" | jq .attrs`."
+  solution: |
+    ```bash
+    docker inspect -f '{{.Config.Image}} {{json .Config.Cmd}} {{json .Config.Labels}} {{json .Config.Env}}' billing
+    docker rm -f billing
+    docker run -d --name billing \
+      --label team=payments --label service=billing --label tier=backend \
+      -e REGION=eu-west-1 -e INVOICE_BATCH=50 \
+      --log-opt labels=team,service --log-opt env=REGION --log-opt tag='{{.Name}}' \
+      busybox:1.37 sh -c 'i=0; while true; do i=$((i+1)); echo "invoice $i sent"; sleep 2; done'
+    sudo tail -1 "$(docker inspect -f '{{.LogPath}}' billing)" | jq .attrs
+    ```
+    (Your region, batch and team values are the ones `docker inspect` showed.)
+  setup: |
+    region=$(printf '%s\n' eu-west-1 eu-central-1 us-east-2 ap-south-1 | shuf | head -1)
+    team=$(printf '%s\n' payments finance revenue | shuf | head -1)
+    echo "$region" > $KL_STATE/region; echo "$team" > $KL_STATE/team
+    docker run -d --name billing --label team=$team --label service=billing --label tier=backend \
+      -e REGION=$region -e INVOICE_BATCH=$((RANDOM % 90 + 10)) \
+      busybox:1.37 sh -c 'i=0; while true; do i=$((i+1)); echo "invoice $i sent"; sleep 2; done' >/dev/null
+    c_get billing '{{.Config.Image}} {{json .Config.Cmd}} {{json .Config.Labels}}' > $KL_STATE/cfg
+    c_get billing '{{range .Config.Env}}{{println .}}{{end}}' | grep -E '^(REGION|INVOICE_BATCH)=' | sort > $KL_STATE/env
+    c_get billing '{{.Id}}' > $KL_STATE/id
+  check: |
+    check "billing was recreated and runs" 'c_running billing && [ "$(c_get billing "{{.Id}}")" != "$(cat $KL_STATE/id)" ]'
+    check "same image, command and labels" '[ "$(c_get billing "{{.Config.Image}} {{json .Config.Cmd}} {{json .Config.Labels}}")" = "$(cat $KL_STATE/cfg)" ]'
+    check_eq "same environment" "$(c_get billing '{{range .Config.Env}}{{println .}}{{end}}' | grep -E '^(REGION|INVOICE_BATCH)=' | sort)" "$(cat $KL_STATE/env)"
+    check_eq "still the json-file driver" "$(c_get billing '{{.HostConfig.LogConfig.Type}}')" "json-file"
+    f=$(c_get billing '{{.LogPath}}')
+    eventually 10 'test -s "$f"'
+    a=$(tail -1 "$f" 2>/dev/null | jq -c '.attrs // {}')
+    check_eq "attrs.team" "$(jq -r '.team // empty' <<<"$a")" "$(cat $KL_STATE/team)"
+    check_eq "attrs.service" "$(jq -r '.service // empty' <<<"$a")" "billing"
+    check_eq "attrs.REGION" "$(jq -r '.REGION // empty' <<<"$a")" "$(cat $KL_STATE/region)"
+    check_eq "attrs.tag is the container's name" "$(jq -r '.tag // empty' <<<"$a")" "billing"
+  solve: |
+    img=$(docker inspect -f '{{.Config.Image}}' billing)
+    team=$(docker inspect -f '{{index .Config.Labels "team"}}' billing)
+    region=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' billing | sed -n 's/^REGION=//p')
+    batch=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' billing | sed -n 's/^INVOICE_BATCH=//p')
+    docker rm -f billing
+    docker run -d --name billing \
+      --label team=$team --label service=billing --label tier=backend \
+      -e REGION=$region -e INVOICE_BATCH=$batch \
+      --log-opt labels=team,service --log-opt env=REGION --log-opt tag='{{.Name}}' \
+      $img sh -c 'i=0; while true; do i=$((i+1)); echo "invoice $i sent"; sleep 2; done'
+
 # ===== Intermediate =====
 
 - id: docker-221
@@ -549,6 +1083,247 @@ exercises:
     k=$(grep -o '[0-9]*' /lab/limit.txt | head -1)
     docker logs --tail "$k" --timestamps batch > /lab/last.txt 2>&1
 
+- id: docker-300
+  title: Ship the logs over syslog
+  difficulty: 3
+  kind: fix
+  tags: [logging-drivers, syslog, rfc5424, log-shipping, dual-logging]
+  tutorial: |
+    **What you're learning.** How the `syslog` logging driver sends a container's output to a collector, why the address is resolved **by the daemon on the host**, and how to make the messages identifiable.
+
+    ### The idea
+
+    With `--log-driver syslog`, the Docker **daemon** (not the container) opens the connection and sends every line as a syslog message:
+
+    ```
+    container stdout/stderr → dockerd (on the host) → udp://127.0.0.1:5514 → collector
+    ```
+
+    So the address is resolved and reached **from the host**:
+
+    - a container name (`udp://collector:5514`) doesn't resolve there: the container never starts (`failed to initialize logging driver`, exit 125);
+    - use an address the host can reach: a published port on `127.0.0.1`, or the collector's real address.
+
+    | Option | Does |
+    |---|---|
+    | `syslog-address=udp://HOST:PORT` (or `tcp://`, `unix://`) | where to send |
+    | `syslog-format=rfc5424` | the modern format: `<14>1 2026-12-03T10:00:00Z host orders 1234 - - order 7 accepted` |
+    | `tag=TEMPLATE` | the APP-NAME field; default is the short container ID. `{{.Name}}` names it |
+    | `syslog-facility=daemon` | the facility (part of the `<PRI>` number) |
+
+    Since Docker 20.10, the daemon also keeps a local copy ("dual logging"), so `docker logs` still works.
+
+    ### Commands you'll use
+
+    ```bash
+    sh /lab/run-orders.sh; echo "exit $?"
+    docker port collector
+    tail -f /lab/collector/received.log
+    docker inspect -f '{{json .HostConfig.LogConfig}}' orders | jq .
+    ```
+
+    ### Common mistakes
+
+    - Putting the app on the collector's network to make the name resolve: the daemon still isn't on that network.
+    - Leaving the default tag: every message is labelled with a hex ID nobody can map back after the container is replaced.
+
+    ### Check your work
+
+    `received.log` gets new RFC 5424 lines whose APP-NAME is `orders`, and `docker logs orders` still shows them.
+  scenario: |
+    A syslog collector runs in the container **`collector`**; it writes every message it
+    receives (UDP port 5514, published on the host as **`127.0.0.1:5514/udp`**) to
+    **`/lab/collector/received.log`**.
+
+    **`/lab/run-orders.sh`** (re)starts the `orders` service with the `syslog` driver, and
+    fails: the container never starts.
+
+    Fix **`run-orders.sh`** so that `orders` runs and its lines reach the collector, as
+    **RFC 5424** messages whose app name (the tag) is the container's name, **`orders`**.
+    Don't change the collector. Run the script when you're done.
+  hints:
+    - "Run the script and read the error: who resolves `collector`, and from where?"
+    - "The daemon runs on the host: `udp://127.0.0.1:5514` reaches the published port."
+    - "`--log-opt syslog-format=rfc5424 --log-opt tag='{{.Name}}'`."
+  solution: |
+    ```bash
+    sh /lab/run-orders.sh      # failed to initialize logging driver: ... lookup collector
+    ```
+    ```sh
+    #!/bin/sh
+    # /lab/run-orders.sh
+    docker rm -f orders 2>/dev/null
+    docker run -d --name orders \
+      --log-driver syslog \
+      --log-opt syslog-address=udp://127.0.0.1:5514 \
+      --log-opt syslog-format=rfc5424 \
+      --log-opt tag='{{.Name}}' \
+      busybox:1.37 sh -c 'i=0; while true; do i=$((i+1)); echo "order $i accepted"; sleep 1; done'
+    ```
+    ```bash
+    sh /lab/run-orders.sh && sleep 3 && tail -3 /lab/collector/received.log
+    ```
+  setup: |
+    mkdir -p /lab/collector; chown "$(lab_user):" /lab/collector
+    t=$(mktemp -d)
+    cat > $t/collector.py <<'EOF'
+    import socket
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("0.0.0.0", 5514))
+    with open("/data/received.log", "a", buffering=1) as out:
+        while True:
+            data, _ = s.recvfrom(65535)
+            out.write(data.decode(errors="replace").rstrip("\n") + "\n")
+    EOF
+    printf 'FROM python:3.12-alpine\nCOPY collector.py /collector.py\nCMD ["python", "-u", "/collector.py"]\n' > $t/Dockerfile
+    docker build -q -t kl-syslog-collector:1 $t >/dev/null; rm -rf $t
+    docker network create logging >/dev/null 2>&1
+    docker run -d --name collector --network logging -p 127.0.0.1:5514:5514/udp -v /lab/collector:/data kl-syslog-collector:1 >/dev/null
+    c_get collector '{{.Id}}' > $KL_STATE/collector-id
+    lab_file /lab/run-orders.sh 0755 <<'EOF'
+    #!/bin/sh
+    # (re)start the orders service, logging to the syslog collector
+    docker rm -f orders 2>/dev/null
+    docker run -d --name orders --network logging \
+      --log-driver syslog \
+      --log-opt syslog-address=udp://collector:5514 \
+      busybox:1.37 sh -c 'i=0; while true; do i=$((i+1)); echo "order $i accepted"; sleep 1; done'
+    EOF
+    sh /lab/run-orders.sh >/dev/null 2>&1 || true
+  check: |
+    check "the collector is the same, running" 'c_running collector && [ "$(c_get collector "{{.Id}}")" = "$(cat $KL_STATE/collector-id)" ]'
+    docker rm -f orders >/dev/null 2>&1
+    n0=$(wc -l < /lab/collector/received.log 2>/dev/null || echo 0)
+    check "run-orders.sh starts orders" 'su "$(lab_user)" -c "sh /lab/run-orders.sh" >/dev/null 2>&1 && c_running orders'
+    check_eq "orders uses the syslog driver" "$(c_get orders '{{.HostConfig.LogConfig.Type}}')" "syslog"
+    eventually 15 '[ "$(tail -n +$((n0 + 1)) /lab/collector/received.log 2>/dev/null | grep -c "order [0-9]* accepted")" -ge 2 ]'
+    new=$(tail -n +$((n0 + 1)) /lab/collector/received.log 2>/dev/null | grep "order [0-9]* accepted" | tail -1)
+    check "new lines reach the collector (got: ${new:-nothing})" '[ -n "$new" ]'
+    check "they are RFC 5424 messages (<PRI>1 TIMESTAMP ...)" 'grep -qE "^<[0-9]+>1 [0-9]{4}-" <<<"$new"'
+    check_eq "their app name is orders" "$(awk '{print $4}' <<<"$new")" "orders"
+    check "docker logs orders still works" 'docker logs orders 2>&1 | grep -q "order [0-9]* accepted"'
+  solve: |
+    cat > /lab/run-orders.sh <<'EOF'
+    #!/bin/sh
+    # (re)start the orders service, logging to the syslog collector.
+    # The daemon sends the logs from the host: use the collector's published port.
+    docker rm -f orders 2>/dev/null
+    docker run -d --name orders \
+      --log-driver syslog \
+      --log-opt syslog-address=udp://127.0.0.1:5514 \
+      --log-opt syslog-format=rfc5424 \
+      --log-opt tag='{{.Name}}' \
+      busybox:1.37 sh -c 'i=0; while true; do i=$((i+1)); echo "order $i accepted"; sleep 1; done'
+    EOF
+    sh /lab/run-orders.sh
+
+- id: docker-301
+  title: "What docker stats reads: the cgroup files"
+  difficulty: 3
+  kind: build
+  tags: [cgroups, cpu-throttling, memory, sysfs, troubleshooting]
+  tutorial: |
+    **What you're learning.** How to read a container's CPU and memory accounting straight from its **cgroup** files, including the numbers `docker stats` doesn't show: CPU **throttling** and the **peak** memory.
+
+    ### The idea
+
+    Each container is a cgroup (v2) directory:
+
+    ```
+    /sys/fs/cgroup/system.slice/docker-<full ID>.scope/
+    ```
+
+    | File | Holds |
+    |---|---|
+    | `cpu.max` | the CPU limit: `QUOTA PERIOD` in µs (`20000 100000` = 0.2 CPU), or `max 100000` |
+    | `cpu.stat` | `usage_usec`, and **`nr_throttled`** / **`throttled_usec`**: how often and how long the limit held it back |
+    | `memory.max` | the memory limit in bytes, or `max` |
+    | `memory.current` | memory in use now |
+    | `memory.peak` | the most it has ever used |
+    | `memory.events` | `oom_kill` and others: how often the limit was hit |
+
+    A container stuck at its CPU limit looks "slow but not busy" in many dashboards; `nr_throttled` growing between two readings proves it.
+
+    ### Commands you'll use
+
+    ```bash
+    cg() { echo /sys/fs/cgroup/system.slice/docker-$(docker inspect -f '{{.Id}}' $1).scope; }
+    cat $(cg api)/cpu.max
+    grep throttled $(cg api)/cpu.stat
+    cat $(cg batch)/memory.peak $(cg batch)/memory.max
+    echo $(( $(cat $(cg batch)/memory.max) / 1024 / 1024 ))
+    ```
+
+    ### Common mistakes
+
+    - Reading `memory.current` for the peak: it's only what's used now.
+    - Taking `nr_periods` for throttling: it counts every period the limit was checked.
+    - Using the short container ID in the path.
+
+    ### Check your work
+
+    Every answer matches the cgroup files at the time of the check.
+  scenario: |
+    Three services, **`api`**, **`web`** and **`worker`**, all run with CPU limits. One of
+    them is slow, and `docker stats` shows nothing unusual. A fourth container, **`batch`**,
+    loaded a large file into memory at start-up.
+
+    Using the cgroup files (not `docker stats`), write:
+
+    1. **`/lab/throttled.txt`**: the one service the CPU limit is holding back;
+    2. **`/lab/cpu-max.txt`**: that container's `cpu.max`, exactly as the file says;
+    3. **`/lab/batch-peak.txt`**: the most memory `batch` has ever used, in bytes;
+    4. **`/lab/batch-limit-mib.txt`**: `batch`'s memory limit, in MiB.
+  hints:
+    - "The directory is `/sys/fs/cgroup/system.slice/docker-<full ID>.scope`."
+    - "`nr_throttled` in `cpu.stat`: read it twice a few seconds apart; the one that grows is held back."
+    - "`memory.peak` is the high-water mark; `memory.max` is in bytes."
+  solution: |
+    ```bash
+    cg() { echo /sys/fs/cgroup/system.slice/docker-$(docker inspect -f '{{.Id}}' $1).scope; }
+    for c in api web worker; do echo "$c $(grep nr_throttled $(cg $c)/cpu.stat)"; done
+    sleep 5
+    for c in api web worker; do echo "$c $(grep nr_throttled $(cg $c)/cpu.stat)"; done
+    echo <the one that grew> > /lab/throttled.txt
+    cat $(cg $(cat /lab/throttled.txt))/cpu.max > /lab/cpu-max.txt
+    cat $(cg batch)/memory.peak > /lab/batch-peak.txt
+    echo $(( $(cat $(cg batch)/memory.max) / 1048576 )) > /lab/batch-limit-mib.txt
+    ```
+  setup: |
+    hot=$(printf '%s\n' api web worker | shuf | head -1); echo "$hot" > $KL_STATE/hot
+    for c in api web worker; do
+      if [ $c = $hot ]; then
+        docker run -d --name $c --cpus 0.$((RANDOM % 2 + 1)) busybox:1.37 sh -c 'while :; do :; done' >/dev/null
+      else
+        docker run -d --name $c --cpus 1.$((RANDOM % 5)) busybox:1.37 sleep 1000000 >/dev/null
+      fi
+    done
+    mb=$(( (RANDOM % 4 + 4) * 32 )); load=$(( mb / 2 + RANDOM % 20 ))
+    docker run -d --name batch --memory ${mb}m python:3.12-alpine python -c "
+    import time
+    data = b'x' * ($load * 1024 * 1024)
+    print('loaded', len(data), flush=True)
+    time.sleep(10**7)" >/dev/null
+    eventually 30 'docker logs batch 2>&1 | grep -q loaded'
+    sleep 2
+  check: |
+    cg() { echo /sys/fs/cgroup/system.slice/docker-$(c_get $1 '{{.Id}}').scope; }
+    ans() { sed 's/[[:space:]]*$//' "$1" 2>/dev/null | grep -v '^$'; }
+    hot=$(cat $KL_STATE/hot)
+    check_eq "/lab/throttled.txt" "$(ans /lab/throttled.txt)" "$hot"
+    check_eq "/lab/cpu-max.txt" "$(ans /lab/cpu-max.txt)" "$(cat $(cg $hot)/cpu.max)"
+    check_eq "/lab/batch-peak.txt" "$(ans /lab/batch-peak.txt)" "$(cat $(cg batch)/memory.peak)"
+    check_eq "/lab/batch-limit-mib.txt" "$(ans /lab/batch-limit-mib.txt)" "$(( $(cat $(cg batch)/memory.max) / 1048576 ))"
+  solve: |
+    cg() { echo /sys/fs/cgroup/system.slice/docker-$(docker inspect -f '{{.Id}}' $1).scope; }
+    thr() { for c in api web worker; do echo "$c $(awk '$1 == "nr_throttled" {print $2}' $(cg $c)/cpu.stat)"; done; }
+    thr > /tmp/kl-t1; sleep 3; thr > /tmp/kl-t2
+    join /tmp/kl-t1 /tmp/kl-t2 | awk '$3 > $2 {print $1}' > /lab/throttled.txt
+    rm -f /tmp/kl-t1 /tmp/kl-t2
+    cat $(cg $(cat /lab/throttled.txt))/cpu.max > /lab/cpu-max.txt
+    cat $(cg batch)/memory.peak > /lab/batch-peak.txt
+    echo $(( $(cat $(cg batch)/memory.max) / 1048576 )) > /lab/batch-limit-mib.txt
+
 # ===== Advanced =====
 
 - id: docker-224
@@ -641,6 +1416,527 @@ exercises:
     docker events --since "$(cat /lab/batch-started)" --until "$(date +%s)" --filter event=die \
       --format '{{.Actor.Attributes.name}} {{.Actor.Attributes.exitCode}}' \
       | awk '$1 ~ /^job-/ && $2 != 0 {print $1}' | sort -u > /lab/failed.txt
+
+- id: docker-302
+  title: An exporter for container restarts
+  difficulty: 4
+  kind: build
+  tags: [metrics, prometheus, engine-api, docker-sock, python, restarts]
+  tutorial: |
+    **What you're learning.** How to write a small metrics **exporter**: a service that asks the Docker Engine API for something monitoring doesn't see (how often each container was restarted) and serves it in the Prometheus text format.
+
+    ### The idea
+
+    ```
+    Prometheus ──GET /metrics──▶ exporter ──GET /containers/…/json──▶ /var/run/docker.sock
+    ```
+
+    The Engine API is HTTP over the Unix socket. `GET /containers/json?all=true` lists containers (running or not); the restart count is only in the detail, `GET /containers/{id}/json` → `RestartCount`.
+
+    Python's standard library can speak HTTP over a Unix socket with a small subclass:
+
+    ```python
+    import http.client, json, socket
+
+    class UnixConnection(http.client.HTTPConnection):
+        def __init__(self, path):
+            super().__init__("localhost")
+            self.unix_path = path
+        def connect(self):
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.sock.connect(self.unix_path)
+
+    def docker(path):
+        c = UnixConnection("/var/run/docker.sock")
+        c.request("GET", path)
+        body = c.getresponse().read()
+        c.close()
+        return json.loads(body)
+    ```
+
+    The output is plain text, one sample per line, labels in braces:
+
+    ```text
+    # HELP container_restarts_total Times Docker restarted the container.
+    # TYPE container_restarts_total counter
+    container_restarts_total{name="flaky"} 4
+    ```
+
+    Compute the values **on every scrape**: containers come and go.
+
+    The exporter runs in a container with the socket mounted. That gives it control of the Docker daemon: mount it **read-only** (`:ro`), which stops the socket file being replaced, not API calls, and never publish the exporter beyond `127.0.0.1` without care.
+
+    ### Commands you'll use
+
+    ```bash
+    docker run -d --name restart-exporter --restart unless-stopped -p 127.0.0.1:9417:9417 \
+      -v /lab/exporter:/app:ro -v /var/run/docker.sock:/var/run/docker.sock:ro \
+      python:3.12-alpine python /app/exporter.py
+    curl -s 127.0.0.1:9417/metrics
+    docker inspect -f '{{.Name}} {{.RestartCount}}' $(docker ps -aq)
+    ```
+
+    ### Common mistakes
+
+    - Using `/containers/json` alone: it has no `RestartCount`.
+    - Building the list once at start-up.
+    - The container name from the API starts with `/`.
+
+    ### Check your work
+
+    Every container (including one created after the exporter started) appears with its current `RestartCount`.
+  scenario: |
+    Monitoring can't see containers that crash and get restarted by Docker. Write an
+    exporter:
+
+    - **`/lab/exporter/exporter.py`** (Python standard library only), serving on port
+      **9417** at **`/metrics`**, one line per container (running or stopped):
+      `container_restarts_total{name="NAME"} RESTART_COUNT`, with `# HELP` and
+      `# TYPE ... counter` lines;
+    - run it as the container **`restart-exporter`** (`python:3.12-alpine`, restart policy
+      `unless-stopped`), published on **`127.0.0.1:9417`**, with the Docker socket mounted
+      **read-only**.
+
+    The containers `flaky`, `steady` and `crashy` show three different restart histories.
+  hints:
+    - "`GET /containers/json?all=true` for the list, then `GET /containers/<Id>/json` for each `RestartCount`; strip the leading `/` from `Name`."
+    - "`http.client.HTTPConnection` subclass whose `connect()` opens an `AF_UNIX` socket; `http.server.ThreadingHTTPServer` to serve."
+    - "`-v /var/run/docker.sock:/var/run/docker.sock:ro -v /lab/exporter:/app:ro`."
+  solution: |
+    ```python
+    # /lab/exporter/exporter.py
+    import http.client, json, socket
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class UnixConnection(http.client.HTTPConnection):
+        def __init__(self, path):
+            super().__init__("localhost")
+            self.unix_path = path
+        def connect(self):
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.sock.connect(self.unix_path)
+
+    def docker(path):
+        c = UnixConnection("/var/run/docker.sock")
+        c.request("GET", path)
+        body = c.getresponse().read()
+        c.close()
+        return json.loads(body)
+
+    class Metrics(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != "/metrics":
+                self.send_error(404)
+                return
+            lines = ["# HELP container_restarts_total Times Docker restarted the container.",
+                     "# TYPE container_restarts_total counter"]
+            for c in docker("/containers/json?all=true"):
+                try:
+                    d = docker(f"/containers/{c['Id']}/json")
+                except Exception:
+                    continue                       # removed while we were looking
+                lines.append(f'container_restarts_total{{name="{d["Name"].lstrip("/")}"}} {d["RestartCount"]}')
+            body = ("\n".join(lines) + "\n").encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; version=0.0.4")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    ThreadingHTTPServer(("", 9417), Metrics).serve_forever()
+    ```
+    ```bash
+    docker run -d --name restart-exporter --restart unless-stopped -p 127.0.0.1:9417:9417 \
+      -v /lab/exporter:/app:ro -v /var/run/docker.sock:/var/run/docker.sock:ro \
+      python:3.12-alpine python /app/exporter.py
+    curl -s 127.0.0.1:9417/metrics
+    ```
+  setup: |
+    mkdir -p /lab/exporter; chown "$(lab_user):" /lab/exporter
+    n=$((RANDOM % 3 + 2)); echo $n > $KL_STATE/flaky
+    docker run -d --name flaky --restart on-failure:$n busybox:1.37 sh -c 'echo "flaky: cannot reach queue"; exit 3' >/dev/null
+    docker run -d --name steady busybox:1.37 sleep 1000000 >/dev/null
+    docker run -d --name crashy --restart on-failure:1 busybox:1.37 sh -c 'echo "crashy: bad config"; exit 1' >/dev/null
+    eventually 30 '[ "$(c_get flaky "{{.RestartCount}} {{.State.Running}}")" = "$n false" ] && [ "$(c_get crashy "{{.RestartCount}} {{.State.Running}}")" = "1 false" ]'
+  check: |
+    check "restart-exporter runs from python:3.12-alpine" 'c_running restart-exporter && [ "$(c_get restart-exporter "{{.Config.Image}}")" = python:3.12-alpine ]'
+    check_eq "restart policy unless-stopped" "$(c_get restart-exporter '{{.HostConfig.RestartPolicy.Name}}')" "unless-stopped"
+    check_eq "the Docker socket is mounted read-only" "$(c_get restart-exporter '{{range .Mounts}}{{if eq .Destination "/var/run/docker.sock"}}{{.RW}}{{end}}{{end}}')" "false"
+    check "published on 127.0.0.1:9417 only" '[ "$(docker port restart-exporter 9417/tcp 2>/dev/null)" = "127.0.0.1:9417" ]'
+    # a container the exporter has never seen
+    docker rm -f kl-newcomer >/dev/null 2>&1
+    on_reset 'docker rm -f kl-newcomer >/dev/null 2>&1'
+    docker run -d --name kl-newcomer --restart on-failure:2 busybox:1.37 sh -c 'exit 1' >/dev/null
+    eventually 20 '[ "$(c_get kl-newcomer "{{.RestartCount}} {{.State.Running}}")" = "2 false" ]'
+    m=$(curl -fs --max-time 10 http://127.0.0.1:9417/metrics 2>/dev/null)
+    check "GET /metrics answers" '[ -n "$m" ]'
+    check "it declares the counter (# TYPE container_restarts_total counter)" 'grep -qx "# TYPE container_restarts_total counter" <<<"$m"'
+    bad=""
+    for c in $(docker ps -a --format '{{.Names}}'); do
+      want=$(c_get $c '{{.RestartCount}}')
+      got=$(grep -F "container_restarts_total{name=\"$c\"} " <<<"$m" | awk '{print $2}')
+      [ "$got" = "$want" ] || bad="$bad $c(got '${got}', want $want)"
+    done
+    check "every container is listed with its restart count${bad:+:$bad}" '[ -z "$bad" ]'
+    docker rm -f kl-newcomer >/dev/null 2>&1
+  solve: |
+    cat > /lab/exporter/exporter.py <<'EOF'
+    import http.client, json, socket
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class UnixConnection(http.client.HTTPConnection):
+        def __init__(self, path):
+            super().__init__("localhost")
+            self.unix_path = path
+        def connect(self):
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.sock.connect(self.unix_path)
+
+    def docker(path):
+        c = UnixConnection("/var/run/docker.sock")
+        c.request("GET", path)
+        body = c.getresponse().read()
+        c.close()
+        return json.loads(body)
+
+    class Metrics(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != "/metrics":
+                self.send_error(404)
+                return
+            lines = ["# HELP container_restarts_total Times Docker restarted the container.",
+                     "# TYPE container_restarts_total counter"]
+            for c in docker("/containers/json?all=true"):
+                try:
+                    d = docker(f"/containers/{c['Id']}/json")
+                except Exception:
+                    continue
+                lines.append(f'container_restarts_total{{name="{d["Name"].lstrip("/")}"}} {d["RestartCount"]}')
+            body = ("\n".join(lines) + "\n").encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; version=0.0.4")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    ThreadingHTTPServer(("", 9417), Metrics).serve_forever()
+    EOF
+    docker run -d --name restart-exporter --restart unless-stopped -p 127.0.0.1:9417:9417 \
+      -v /lab/exporter:/app:ro -v /var/run/docker.sock:/var/run/docker.sock:ro \
+      python:3.12-alpine python /app/exporter.py
+    for i in $(seq 1 20); do curl -fs http://127.0.0.1:9417/metrics >/dev/null && break; sleep 1; done
+
+- id: docker-303
+  title: Follow one request through three services
+  difficulty: 4
+  kind: fix
+  tags: [request-id, tracing, compose, docker-logs, correlation]
+  tutorial: |
+    **What you're learning.** How a **request ID** passed from service to service lets you put one request's log lines from several containers back together, and what breaks the chain.
+
+    ### The idea
+
+    ```
+    client ──▶ front ──▶ api ──▶ stock
+               rid=7f3a   rid=7f3a   rid=7f3a     ← the same ID in every log line
+    ```
+
+    The first service takes the client's `X-Request-ID` (or makes one) and **every** service passes it on in its own outgoing requests. If one service sends it under another name, or not at all, the next service invents a new ID, and the trail goes cold at that hop.
+
+    To read one request across containers, take each container's lines with the ID, label them, and sort by **Docker's timestamps** (`-t`), which all come from the same clock:
+
+    ```bash
+    for c in front api stock; do
+      docker logs -t $c 2>&1 | grep -F "rid=$RID" | sed "s/^\([^ ]*\) /\1 $c: /"
+    done | sort | cut -d' ' -f2-
+    ```
+
+    `sort` works on RFC 3339 timestamps because they have a fixed width and go from year down to nanosecond.
+
+    ### Commands you'll use
+
+    ```bash
+    curl -s -H 'X-Request-ID: test-1' 127.0.0.1:18080/order/widget
+    docker logs -t api | tail
+    docker compose -f /lab/shop/compose.yaml config | grep -A3 environment
+    docker compose -f /lab/shop/compose.yaml up -d
+    ```
+
+    ### Common mistakes
+
+    - Sorting by the apps' own timestamps when their clocks or formats differ.
+    - `grep rid=$RID` without `-F` and with a prefix-like ID: `rid=a1` also matches `rid=a12`. End the pattern with a space, or use `-w`.
+    - Editing the running container instead of the compose file: the next `up` puts the bug back.
+
+    ### Check your work
+
+    A failing request with your own ID shows up in all three services, and `trace.sh` prints them in order.
+  scenario: |
+    **`/lab/shop`** runs three services with Compose: **`front`** (published on
+    `127.0.0.1:18080`) → **`api`** → **`stock`**. Each logs one line per request with
+    `rid=<request ID>`. A customer's failed order can be followed through `front` and
+    `api`, but `stock` logs a different ID for it.
+
+    1. Fix the shop's configuration so the same request ID reaches all three services.
+       Don't change `app.py`; keep the service and container names.
+    2. Write **`/lab/trace.sh RID`**: it prints every log line with that request ID from
+       the three containers, each line as **`CONTAINER: LINE`** (the line as `docker logs`
+       shows it), ordered by the time Docker received them.
+  hints:
+    - "Send a request with `-H 'X-Request-ID: mine-1'` and grep each container's log for `rid=mine-1`. Which hop loses it?"
+    - "`app.py` sends the ID upstream under the header named by `FORWARD_HEADER`; look at the compose file's environment for `api`."
+    - "For the trace: `docker logs -t`, prefix the container name after the timestamp, `sort`, then cut the timestamp off."
+  solution: |
+    ```bash
+    curl -s -H 'X-Request-ID: mine-1' 127.0.0.1:18080/order/nothing
+    for c in front api stock; do docker logs $c 2>&1 | tail -1; done
+    grep -n FORWARD_HEADER /lab/shop/compose.yaml     # api: X-Correlation-ID
+    sed -i 's/X-Correlation-ID/X-Request-ID/' /lab/shop/compose.yaml
+    docker compose -f /lab/shop/compose.yaml up -d
+    ```
+    ```sh
+    #!/bin/sh
+    # /lab/trace.sh RID: one request's lines from front, api and stock, in order
+    rid=${1:?usage: trace.sh RID}
+    for c in front api stock; do
+      docker logs -t "$c" 2>&1 | grep -F "rid=$rid " | sed "s/^\([^ ]*\) /\1 $c: /"
+    done | sort | cut -d' ' -f2-
+    ```
+  setup: |
+    lab_file /lab/shop/app.py <<'EOF'
+    # one small HTTP service; ROLE decides what it does
+    import json, os, urllib.error, urllib.request, uuid
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    ROLE = os.environ["ROLE"]
+    UPSTREAM = os.environ.get("UPSTREAM")
+    FORWARD_HEADER = os.environ.get("FORWARD_HEADER", "X-Request-ID")
+    STOCK = {"widget": 7, "gadget": 0, "gizmo": 3}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            rid = self.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
+            if ROLE == "stock":
+                item = self.path.rsplit("/", 1)[-1]
+                if item in STOCK:
+                    code, body = 200, {"item": item, "qty": STOCK[item]}
+                else:
+                    code, body = 404, {"error": f"unknown item {item}"}
+            else:
+                req = urllib.request.Request(UPSTREAM + self.path, headers={FORWARD_HEADER: rid})
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as r:
+                        code, body = 200, json.loads(r.read())
+                except urllib.error.HTTPError as e:
+                    code, body = 502, {"error": f"{ROLE}: upstream returned {e.code}"}
+            extra = f" error={body['error']!r}" if code >= 400 else ""
+            print(f"{ROLE} rid={rid} path={self.path} status={code}{extra}", flush=True)
+            data = json.dumps(body).encode()
+            self.send_response(code)
+            self.send_header("X-Request-ID", rid)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    ThreadingHTTPServer(("", 8000), Handler).serve_forever()
+    EOF
+    lab_file /lab/shop/Dockerfile <<'EOF'
+    FROM python:3.12-alpine
+    COPY app.py /app.py
+    CMD ["python", "/app.py"]
+    EOF
+    lab_file /lab/shop/compose.yaml <<'EOF'
+    name: shop
+    services:
+      front:
+        build: .
+        image: shop/app:1
+        container_name: front
+        environment:
+          ROLE: front
+          UPSTREAM: http://api:8000
+        ports: ["127.0.0.1:18080:8000"]
+      api:
+        image: shop/app:1
+        container_name: api
+        environment:
+          ROLE: api
+          UPSTREAM: http://stock:8000
+          FORWARD_HEADER: X-Correlation-ID
+      stock:
+        image: shop/app:1
+        container_name: stock
+        environment:
+          ROLE: stock
+    EOF
+    md5sum /lab/shop/app.py > $KL_STATE/app.md5
+    docker compose -f /lab/shop/compose.yaml build -q >/dev/null 2>&1
+    docker compose -f /lab/shop/compose.yaml up -d >/dev/null 2>&1
+    eventually 30 'curl -fs http://127.0.0.1:18080/order/widget'
+    for i in widget gizmo widget sprocket gadget; do curl -s -o /dev/null http://127.0.0.1:18080/order/$i; done
+  check: |
+    check "app.py is unchanged" 'md5sum -c --quiet $KL_STATE/app.md5'
+    check "front, api and stock are running" 'c_running front && c_running api && c_running stock'
+    rid="chk$RANDOM$RANDOM"
+    code=$(curl -s -o /dev/null -w '%{http_code}' -H "X-Request-ID: $rid" http://127.0.0.1:18080/order/nope-$RANDOM)
+    check_eq "a request for an unknown item fails at the front" "$code" "502"
+    sleep 1
+    for c in front api stock; do
+      check "$c logged rid=$rid" 'docker logs $c 2>&1 | grep -qF "rid=$rid "'
+    done
+    want=$(for c in front api stock; do docker logs -t $c 2>&1 | grep -F "rid=$rid " | sed "s/^\([^ ]*\) /\1 $c: /"; done | sort | cut -d' ' -f2-)
+    check "/lab/trace.sh exists" 'test -s /lab/trace.sh'
+    got=$(su "$(lab_user)" -c "sh /lab/trace.sh $rid" 2>&1)
+    check_eq "trace.sh $rid" "$got" "$want"
+  solve: |
+    sed -i 's/X-Correlation-ID/X-Request-ID/' /lab/shop/compose.yaml
+    docker compose -f /lab/shop/compose.yaml up -d
+    cat > /lab/trace.sh <<'EOF'
+    #!/bin/sh
+    # trace.sh RID: one request's lines from front, api and stock, in order
+    rid=${1:?usage: trace.sh RID}
+    for c in front api stock; do
+      docker logs -t "$c" 2>&1 | grep -F "rid=$rid " | sed "s/^\([^ ]*\) /\1 $c: /"
+    done | sort | cut -d' ' -f2-
+    EOF
+    for i in $(seq 1 20); do curl -fs http://127.0.0.1:18080/order/widget >/dev/null && break; sleep 1; done
+
+- id: docker-304
+  title: Rotate a log file without losing a line
+  difficulty: 4
+  kind: fix
+  tags: [log-rotation, signals, sighup, file-descriptors, volumes]
+  tutorial: |
+    **What you're learning.** Why renaming a log file that a process has open doesn't make the process write to a new file, and how to rotate it without losing or duplicating a line.
+
+    ### The idea
+
+    A process writes to an **open file descriptor**, which points at the file's **inode**, not its name:
+
+    ```
+    mv app.log app.log.1      the name changes; the inode, and the open descriptor, don't
+                              → the app keeps writing into app.log.1, app.log never comes back
+    ```
+
+    Two ways to rotate:
+
+    | Method | How | Risk |
+    |---|---|---|
+    | **move + reopen** | `mv app.log app.log.1`, then tell the app to reopen its log (by convention **SIGHUP**) | none: lines go to the old file until the reopen, then to the new one |
+    | **copytruncate** | `cp app.log app.log.1 && : > app.log` | lines written between the copy and the truncate are **lost** |
+
+    With Docker, send the signal to the container's main process:
+
+    ```bash
+    docker kill --signal HUP app
+    ```
+
+    The app must handle it (this one does; see `app.py`). `docker restart` would also reopen the file, but it restarts the app.
+
+    ### Commands you'll use
+
+    ```bash
+    ls -li /lab/logs/
+    tail -2 /lab/logs/app.log.1; sleep 1; tail -2 /lab/logs/app.log.1     # still growing?
+    docker kill --signal HUP app
+    ```
+
+    ### Common mistakes
+
+    - `docker restart app`: the counter starts over and a restart is an outage.
+    - Sending HUP **before** the `mv`: the app reopens the same file.
+    - Shifting `.1` to `.2` after moving `app.log` to `.1`: you overwrite what you just rotated.
+
+    ### Check your work
+
+    After two rotations, `app.log.2`, `app.log.1` and `app.log` together hold every line, once, in order, and `app.log` keeps growing.
+  scenario: |
+    The container **`app`** writes numbered lines (`seq N ...`) to **`/lab/logs/app.log`**
+    (a bind mount). **`/lab/rotate.sh`**, run every night, keeps two old files:
+    `app.log` → `app.log.1` → `app.log.2`. Since it was installed, `app.log` disappears
+    after the first rotation, and everything lands in `app.log.1`.
+
+    Fix **`rotate.sh`** so that after each run the app writes to a new `app.log`, and over
+    several rotations not a single line is lost or written twice. Don't change the app or
+    restart its container; don't copy or truncate the log (the app writes too fast for that).
+  hints:
+    - "`ls -li /lab/logs` before and after: which file is the app writing to?"
+    - "`app.py` reopens its log when it gets SIGHUP: `docker kill --signal HUP app`, after the `mv`."
+  solution: |
+    ```sh
+    #!/bin/sh
+    # /lab/rotate.sh: app.log -> app.log.1 -> app.log.2, then make the app reopen app.log
+    set -e
+    cd /lab/logs
+    [ -f app.log.1 ] && mv -f app.log.1 app.log.2
+    mv app.log app.log.1
+    docker kill --signal HUP app >/dev/null
+    ```
+  setup: |
+    mkdir -p /lab/logs /lab/app; chown "$(lab_user):" /lab/logs
+    lab_file /lab/app/app.py <<'EOF'
+    # writes a numbered line every 20 ms; reopens its log file on SIGHUP
+    import signal, time
+    PATH = "/logs/app.log"
+    reopen = False
+    def on_hup(signum, frame):
+        global reopen
+        reopen = True
+    signal.signal(signal.SIGHUP, on_hup)
+    log = open(PATH, "a", buffering=1)
+    n = 0
+    while True:
+        if reopen:
+            reopen = False
+            log.close()
+            log = open(PATH, "a", buffering=1)
+        n += 1
+        log.write(f"seq {n} handled request at {time.time():.3f}\n")
+        time.sleep(0.02)
+    EOF
+    md5sum /lab/app/app.py > $KL_STATE/app.md5
+    docker run -d --name app -v /lab/logs:/logs -v /lab/app:/app:ro python:3.12-alpine python /app/app.py >/dev/null
+    c_get app '{{.Id}}' > $KL_STATE/app-id
+    lab_file /lab/rotate.sh 0755 <<'EOF'
+    #!/bin/sh
+    # nightly: app.log -> app.log.1 -> app.log.2
+    cd /lab/logs
+    [ -f app.log.1 ] && mv -f app.log.1 app.log.2
+    mv app.log app.log.1
+    EOF
+    eventually 15 'test -s /lab/logs/app.log'
+  check: |
+    check "app.py is unchanged" 'md5sum -c --quiet $KL_STATE/app.md5'
+    check_not "rotate.sh doesn't copy, truncate or restart" 'grep -Ev "^[[:space:]]*#" /lab/rotate.sh | grep -qE "(^|[^a-z])(cp|truncate|copytruncate|restart)([^a-z]|$)|: *>|^ *> *app\.log"'
+    # start from a clean slate with the same container (its counter restarts with it)
+    docker stop -t 2 app >/dev/null 2>&1; rm -f /lab/logs/app.log*; docker start app >/dev/null 2>&1
+    check "app is the same container, running" 'c_running app && [ "$(c_get app "{{.Id}}")" = "$(cat $KL_STATE/app-id)" ]'
+    eventually 10 'test -s /lab/logs/app.log'
+    sleep 1
+    rotate() { su "$(lab_user)" -c "sh /lab/rotate.sh" >/dev/null 2>&1; }
+    i0=$(stat -c %i /lab/logs/app.log)
+    rotate; sleep 1.5
+    check "after a rotation, app.log.1 is the old file (moved, not copied)" '[ "$(stat -c %i /lab/logs/app.log.1 2>/dev/null)" = "$i0" ]'
+    rotate; sleep 1.5
+    s1=$(wc -l < /lab/logs/app.log 2>/dev/null || echo 0); sleep 1; s2=$(wc -l < /lab/logs/app.log 2>/dev/null || echo 0)
+    check "after two rotations, the app writes to a new app.log" '[ "$s2" -gt "$s1" ]'
+    seqs=$(cat /lab/logs/app.log.2 /lab/logs/app.log.1 /lab/logs/app.log 2>/dev/null | awk '{print $2}')
+    check "app.log.2 + app.log.1 + app.log: every line once, in order, from seq 1" '[ -n "$seqs" ] && awk "NR != \$1 {bad = 1} END {exit bad}" <<<"$seqs"'
+    check "app.log.1 stopped growing (the app let go of it)" 'a=$(wc -l < /lab/logs/app.log.1); sleep 1; [ "$(wc -l < /lab/logs/app.log.1)" = "$a" ]'
+  solve: |
+    cat > /lab/rotate.sh <<'EOF'
+    #!/bin/sh
+    # nightly: app.log -> app.log.1 -> app.log.2, then make the app reopen app.log
+    set -e
+    cd /lab/logs
+    [ -f app.log.1 ] && mv -f app.log.1 app.log.2
+    mv app.log app.log.1
+    docker kill --signal HUP app >/dev/null
+    EOF
 
 # ===== Capstone: a real-world lab =====
 

@@ -4,6 +4,537 @@ profile: docker
 order: 12
 exercises:
 
+# ===== Beginner =====
+
+- id: docker-285
+  title: A container is a process on the host
+  difficulty: 1
+  kind: build
+  tags: [processes, namespaces, cgroups, proc, runtime]
+  tutorial: |
+    **What you're learning.** That a running container is an ordinary Linux process on the host, put in **namespaces** (what it can see) and a **cgroup** (what it may use), and where to find each.
+
+    ### The idea
+
+    ```
+    host
+    ├── PID 1 systemd
+    ├── containerd
+    │   └── containerd-shim-runc-v2
+    │       └── redis-server *:6379     ← the container's "PID 1", host PID e.g. 23817
+    ```
+
+    | Ask | Where the host keeps it |
+    |---|---|
+    | the container's main process | `docker inspect -f '{{.State.Pid}}' NAME` |
+    | its command line | `/proc/PID/cmdline` (NUL-separated) |
+    | its namespaces | `/proc/PID/ns/*`: symlinks like `net:[4026532301]`; two processes are in the same namespace when the numbers match |
+    | its cgroup | `/proc/PID/cgroup` → `0::/system.slice/docker-ID.scope`, under `/sys/fs/cgroup` |
+    | its memory limit | `memory.max` in that cgroup directory (bytes, or `max`) |
+
+    A container gets its own `pid`, `net`, `mnt`, `uts`, `ipc` and `cgroup` namespaces by default; without user-namespace remapping it **shares the host's `user` namespace**, so root in the container is root on the host (with fewer capabilities).
+
+    Reading another user's `/proc/PID/ns` needs root: use `sudo`.
+
+    ### Commands you'll use
+
+    ```bash
+    pid=$(docker inspect -f '{{.State.Pid}}' cache)
+    ps -o pid,ppid,user,cmd -p $pid
+    tr '\0' ' ' < /proc/$pid/cmdline; echo
+    sudo ls -l /proc/$pid/ns/ /proc/1/ns/
+    for n in cgroup ipc mnt net pid time user uts; do
+      [ "$(sudo readlink /proc/$pid/ns/$n)" = "$(sudo readlink /proc/1/ns/$n)" ] && echo "$n shared"
+    done
+    cat /proc/$pid/cgroup
+    cat /sys/fs/cgroup$(cut -d: -f3 /proc/$pid/cgroup)/memory.max
+    ```
+
+    ### Common mistakes
+
+    - Using the PID that `docker exec cache ps` shows (1): that's the number *inside* the container's PID namespace.
+    - Comparing `pid_for_children` instead of `pid`.
+
+    ### Check your work
+
+    Each file holds one answer, and the `cache` container is still the same, running one.
+  scenario: |
+    The container **`cache`** (Redis) is running. Look at it **from the host**, as the
+    kernel sees it, and write:
+
+    1. **`/lab/pid.txt`**: the host PID of its main process.
+    2. **`/lab/cmdline.txt`**: that process's command line as the host's `/proc` shows it
+       (arguments separated by single spaces).
+    3. **`/lab/shared-ns.txt`**: the namespace types it **shares** with the host's PID 1,
+       one per line, from: `cgroup ipc mnt net pid time user uts`.
+    4. **`/lab/memory-max.txt`**: the memory limit of its cgroup, read from the cgroup's
+       `memory.max` file (the number of bytes).
+
+    Don't restart or change `cache`.
+  hints:
+    - "`docker inspect -f '{{.State.Pid}}' cache`, then everything is under `/proc/PID/`."
+    - "`sudo readlink /proc/PID/ns/net` and `sudo readlink /proc/1/ns/net`: the same number means the same namespace."
+    - "`/proc/PID/cgroup` names the cgroup; prepend `/sys/fs/cgroup` and read `memory.max`."
+  solution: |
+    ```bash
+    pid=$(docker inspect -f '{{.State.Pid}}' cache)
+    echo $pid > /lab/pid.txt
+    tr '\0' ' ' < /proc/$pid/cmdline | sed 's/ *$//' > /lab/cmdline.txt
+    for n in cgroup ipc mnt net pid time user uts; do
+      [ "$(sudo readlink /proc/$pid/ns/$n)" = "$(sudo readlink /proc/1/ns/$n)" ] && echo $n
+    done > /lab/shared-ns.txt
+    cat /sys/fs/cgroup$(cut -d: -f3 /proc/$pid/cgroup)/memory.max > /lab/memory-max.txt
+    ```
+  setup: |
+    mb=$(( (RANDOM % 8 + 4) * 16 ))
+    docker run -d --name cache --memory ${mb}m redis:7.4-alpine >/dev/null
+    eventually 20 '[ "$(docker inspect -f "{{.State.Running}}" cache)" = true ]'
+    c_get cache '{{.Id}}' > $KL_STATE/cache-id
+  check: |
+    pid=$(c_get cache '{{.State.Pid}}')
+    check "cache is the same container, still running" 'c_running cache && [ "$(c_get cache "{{.Id}}")" = "$(cat $KL_STATE/cache-id)" ]'
+    ans() { sed 's/[[:space:]]*$//' "$1" 2>/dev/null | grep -v '^$'; }
+    check_eq "/lab/pid.txt" "$(ans /lab/pid.txt)" "$pid"
+    check_eq "/lab/cmdline.txt" "$(ans /lab/cmdline.txt)" "$(tr '\0' ' ' < /proc/$pid/cmdline | sed 's/ *$//')"
+    want=$(for n in cgroup ipc mnt net pid time user uts; do [ "$(readlink /proc/$pid/ns/$n)" = "$(readlink /proc/1/ns/$n)" ] && echo $n; done)
+    check_eq "/lab/shared-ns.txt" "$(ans /lab/shared-ns.txt | sort | xargs)" "$(echo $want)"
+    check_eq "/lab/memory-max.txt" "$(ans /lab/memory-max.txt)" "$(cat /sys/fs/cgroup$(cut -d: -f3 /proc/$pid/cgroup)/memory.max)"
+  solve: |
+    pid=$(docker inspect -f '{{.State.Pid}}' cache)
+    echo $pid > /lab/pid.txt
+    tr '\0' ' ' < /proc/$pid/cmdline | sed 's/ *$//' > /lab/cmdline.txt
+    for n in cgroup ipc mnt net pid time user uts; do
+      [ "$(sudo readlink /proc/$pid/ns/$n)" = "$(sudo readlink /proc/1/ns/$n)" ] && echo $n
+    done > /lab/shared-ns.txt
+    cat /sys/fs/cgroup$(cut -d: -f3 /proc/$pid/cgroup)/memory.max > /lab/memory-max.txt
+
+- id: docker-286
+  title: What survives a restart, and what a new container forgets
+  difficulty: 2
+  kind: fix
+  tags: [container-lifecycle, writable-layer, volumes, recreate, env]
+  tutorial: |
+    **What you're learning.** The difference between restarting a container and replacing it, and why data that must outlive the container belongs on a volume.
+
+    ### The idea
+
+    A container is its image plus a thin **writable layer** plus its settings (env, ports, mounts...).
+
+    | Action | Writable layer (files written inside) | Settings |
+    |---|---|---|
+    | `docker restart` / `stop` + `start` | **kept** | kept, can't be changed |
+    | `docker rm` + `docker run` (recreate) | **gone** | whatever the new `run` says |
+
+    Settings such as environment variables are fixed when the container is **created**, so changing one means recreating it, and recreating throws away everything written inside. Data that must survive belongs on a **volume**:
+
+    ```bash
+    docker cp notes:/data/. /tmp/notes-backup/          # rescue it first
+    docker volume create notes-data
+    docker rm -f notes
+    docker run -d --name notes -e MODE=final -v notes-data:/data alpine:3.22 sleep infinity
+    docker cp /tmp/notes-backup/. notes:/data/
+    ```
+
+    ### Commands you'll use
+
+    ```bash
+    docker exec notes cat /data/notes.txt
+    docker inspect -f '{{json .Config.Env}}' notes
+    docker inspect -f '{{json .Mounts}}' notes
+    docker diff notes                    # A = added, C = changed, in the writable layer
+    ```
+
+    ### Common mistakes
+
+    - `docker rm` before copying the data out: it's gone for good.
+    - Trying `docker update -e`: `update` changes resources and restart policy only.
+    - Mounting the empty volume and forgetting to put the data back.
+
+    ### Check your work
+
+    `notes` has `MODE=final`, `/data` is the volume `notes-data`, and the notes are the same as before.
+  scenario: |
+    The container **`notes`** keeps the team's meeting notes in **`/data/notes.txt`**,
+    inside its writable layer (no volume). It was started with **`MODE=draft`**.
+
+    1. Restart it once (`docker restart notes`). Did `/data/notes.txt` survive? Write
+       `yes` or `no` to **`/lab/restart.txt`**.
+    2. The team now needs **`MODE=final`**. Replace the container: same name, same image
+       (`alpine:3.22`), command `sleep infinity`, with `MODE=final`, and its **`/data` on a
+       named volume `notes-data`**, so the next replacement keeps the notes.
+    3. The new container's `/data/notes.txt` must be **exactly** the old one.
+  hints:
+    - "Environment variables can't change on an existing container: it has to be recreated, and the writable layer goes with the old one."
+    - "Copy the notes out first (`docker cp notes:/data/notes.txt /tmp/`), recreate with `-e MODE=final -v notes-data:/data`, then copy them back in."
+  solution: |
+    ```bash
+    docker restart notes && docker exec notes cat /data/notes.txt   # still there
+    echo yes > /lab/restart.txt
+    docker cp notes:/data/notes.txt /tmp/notes.txt
+    docker rm -f notes
+    docker run -d --name notes -e MODE=final -v notes-data:/data alpine:3.22 sleep infinity
+    docker cp /tmp/notes.txt notes:/data/notes.txt
+    docker exec notes cat /data/notes.txt
+    ```
+  setup: |
+    docker run -d --name notes -e MODE=draft alpine:3.22 sleep infinity >/dev/null
+    for i in 1 2 3 4 5; do echo "$(date +%F) item $i: decision $(head -c4 /dev/urandom | od -An -tx1 | tr -d ' \n')"; done > $KL_STATE/notes.txt
+    docker exec notes mkdir -p /data
+    docker cp $KL_STATE/notes.txt notes:/data/notes.txt
+    c_get notes '{{.Id}}' > $KL_STATE/notes-id
+  check: |
+    check_eq "/lab/restart.txt" "$(tr -d '[:space:]' < /lab/restart.txt 2>/dev/null | tr A-Z a-z)" "yes"
+    check "notes was replaced (a new container)" 'c_running notes && [ "$(c_get notes "{{.Id}}")" != "$(cat $KL_STATE/notes-id)" ]'
+    check_eq "image alpine:3.22, command sleep infinity" "$(c_get notes '{{.Config.Image}} {{join .Config.Cmd " "}}')" "alpine:3.22 sleep infinity"
+    check "MODE=final (and no MODE=draft)" 'docker exec notes printenv MODE | grep -qx final'
+    check_eq "/data is the named volume notes-data" "$(c_get notes '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Type}}:{{.Name}}{{end}}{{end}}')" "volume:notes-data"
+    check "the notes are exactly the old ones" 'docker exec notes cat /data/notes.txt | cmp -s - $KL_STATE/notes.txt'
+  solve: |
+    docker restart notes >/dev/null
+    docker exec notes test -f /data/notes.txt && echo yes > /lab/restart.txt
+    docker cp notes:/data/notes.txt /tmp/kl-notes.txt
+    docker rm -f notes
+    docker run -d --name notes -e MODE=final -v notes-data:/data alpine:3.22 sleep infinity
+    docker cp /tmp/kl-notes.txt notes:/data/notes.txt
+    rm -f /tmp/kl-notes.txt
+
+- id: docker-287
+  title: "125, 126, 127: who failed?"
+  difficulty: 2
+  kind: fix
+  tags: [exit-codes, docker-run, mounts, permissions, troubleshooting]
+  tutorial: |
+    **What you're learning.** The three exit codes `docker run` uses for "the program never ran", what each one blames, and how to fix each.
+
+    ### The idea
+
+    Most exit codes are the **program's**. Three are reserved for failures to start it:
+
+    | Code | Who failed | Typical message | Typical cause |
+    |---|---|---|---|
+    | **125** | **Docker itself**: the container couldn't be created or started | `docker: Error response from daemon: invalid mount config ...` | bad flag, a bind-mount source that doesn't exist, unknown image option |
+    | **126** | the command was **found but can't be executed** | `exec /jobs/x.sh: permission denied` | the file isn't executable, or it's a directory |
+    | **127** | the command was **not found** | `exec: "/jobs/x": stat /jobs/x: no such file or directory` | wrong path or name, not in `$PATH` |
+
+    Anything else (1, 2, 137...) means the program **did** start and ended that way.
+
+    ### Commands you'll use
+
+    ```bash
+    docker run --rm busybox:1.37 /nope; echo "exit $?"
+    ls -l /lab/jobs/
+    chmod +x /lab/jobs/cleanup.sh
+    sh -x /lab/nightly.sh            # every command, as it runs
+    ```
+
+    ### Common mistakes
+
+    - Reading 125 as "the job failed": the job never ran.
+    - Fixing 126 with `--privileged` or `--user root`: it's the file's mode.
+    - `--mount type=bind,source=PATH` needs PATH to exist (`-v` would silently create an empty directory instead).
+
+    ### Check your work
+
+    `/lab/nightly.sh` prints exit 0 for all three jobs, and each job leaves its `.done` file.
+  scenario: |
+    The nightly script **`/lab/nightly.sh`** runs three jobs (`export`, `cleanup`,
+    `rotate`), each in a container with **`/lab/jobs`** mounted at `/jobs`. Last night's
+    log, **`/lab/nightly.log`**, shows the three exit codes 125, 126 and 127; none of the
+    jobs ran.
+
+    1. Write **`/lab/codes.txt`** with three lines, `CODE JOB`, saying which job failed
+       with which code (for example `125 export`).
+    2. Fix the problems so that `sh /lab/nightly.sh` runs all three jobs with exit code 0.
+       Fix what's actually wrong; don't change the jobs' scripts' contents.
+  hints:
+    - "125: Docker couldn't create the container; read the `docker:` error. 126: found but not executable. 127: not found."
+    - "Compare the paths in `nightly.sh` with `ls -l /lab/jobs`: a mount source, a command name and a file mode."
+  solution: |
+    ```bash
+    cat /lab/nightly.log
+    sh /lab/nightly.sh                 # read each error
+    ls -l /lab/jobs
+    ```
+    The three faults are shuffled per lab: a `--mount` source that doesn't exist (125), a
+    script without its executable bit (126), and a command path without `.sh` (127).
+    ```bash
+    chmod +x /lab/jobs/<the-126-job>.sh
+    vi /lab/nightly.sh                 # fix the mount source and the command path
+    sh /lab/nightly.sh
+    ```
+  setup: |
+    mkdir -p /lab/jobs/out
+    for j in export cleanup rotate; do
+      lab_file /lab/jobs/$j.sh 0755 <<EOF
+    #!/bin/sh
+    echo "$j running"
+    date > /jobs/out/$j.done
+    EOF
+    done
+    faults=($(printf '%s\n' 125 126 127 | shuf)); jobs=(export cleanup rotate)
+    : > $KL_STATE/codes
+    {
+      echo '#!/bin/sh'
+      echo '# nightly jobs: each runs in a container with /lab/jobs mounted at /jobs'
+      echo 'run() { name=$1; shift; docker run --rm "$@"; echo "job $name exit $?"; }'
+      for i in 0 1 2; do
+        j=${jobs[$i]}; src=/lab/jobs; cmd=/jobs/$j.sh
+        case ${faults[$i]} in
+          125) src=/lab/job ;;
+          126) chmod 644 /lab/jobs/$j.sh ;;
+          127) cmd=/jobs/$j ;;
+        esac
+        echo "${faults[$i]} $j" >> $KL_STATE/codes
+        echo "run $j --mount type=bind,source=$src,target=/jobs busybox:1.37 $cmd"
+      done
+    } > /lab/nightly.sh
+    chmod 755 /lab/nightly.sh; chown -R "$(lab_user):" /lab
+    (cd /lab/jobs && md5sum export.sh cleanup.sh rotate.sh) > $KL_STATE/jobs.md5
+    sort -o $KL_STATE/codes $KL_STATE/codes
+    su "$(lab_user)" -c 'sh /lab/nightly.sh' 2>/dev/null | grep '^job ' > /lab/nightly.log
+    chown "$(lab_user):" /lab/nightly.log
+  check: |
+    check_eq "/lab/codes.txt" "$(grep -v '^[[:space:]]*$' /lab/codes.txt 2>/dev/null | awk '{print $1, $2}' | sort)" "$(cat $KL_STATE/codes)"
+    check "the jobs' scripts have the same contents" '(cd /lab/jobs && md5sum -c --quiet $KL_STATE/jobs.md5)'
+    rm -f /lab/jobs/out/*.done
+    out=$(su "$(lab_user)" -c 'sh /lab/nightly.sh' 2>&1)
+    for j in export cleanup rotate; do
+      check "job $j exits 0" 'grep -qx "job $j exit 0" <<<"$out"'
+      check "job $j ran (out/$j.done)" 'test -s /lab/jobs/out/$j.done'
+    done
+  solve: |
+    cd /lab
+    sed -i 's|source=/lab/job,|source=/lab/jobs,|; s|\(busybox:1.37 /jobs/[a-z]*\)$|\1.sh|' nightly.sh
+    chmod 755 jobs/*.sh
+    awk '/exit/ {print $4, $2}' nightly.log | sort > codes.txt
+    sh nightly.sh
+
+- id: docker-288
+  title: Inside the registry's disk
+  difficulty: 2
+  kind: build
+  tags: [registry, storage, blobs, manifests, deduplication]
+  tutorial: |
+    **What you're learning.** How a registry stores images on disk: content-addressed **blobs**, and per-repository **links** that give them names. Once you've seen it, "the registry is full" and "delete a tag" make sense.
+
+    ### The idea
+
+    The `registry:2` image keeps everything under `/var/lib/registry/docker/registry/v2/`:
+
+    ```
+    blobs/sha256/ab/abcd…/data          every manifest, config and layer, ONCE, named by its sha256
+    repositories/app/
+      _manifests/tags/2/current/link     → sha256:… of the manifest tag "2" points to
+      _manifests/revisions/sha256/…/link
+      _layers/sha256/…/link              layers this repository may use
+    ```
+
+    - A repository path with slashes (`ops/tools`) is stored as nested folders: `repositories/ops/tools/`.
+    - A **manifest** is a small JSON blob listing a config blob and layer blobs by digest.
+    - Two images built on the same base share its layer **blobs**: they're stored once, however many repositories and tags use them.
+    - Deleting a tag removes a `link`, not the blobs; the space comes back only after garbage collection (docker-144).
+
+    ### Commands you'll use
+
+    ```bash
+    R=/srv/registry/docker/registry/v2
+    ls $R/repositories
+    cat $R/repositories/app/_manifests/tags/2/current/link; echo
+    d=$(cat $R/repositories/app/_manifests/tags/2/current/link | cut -d: -f2)
+    jq . $R/blobs/sha256/${d:0:2}/$d/data          # the manifest
+    jq -r '.layers[].digest' $R/blobs/sha256/${d:0:2}/$d/data
+    find $R/blobs -name data | wc -l
+    ```
+
+    ### Common mistakes
+
+    - Counting tags or repositories instead of blobs: one blob can belong to many images.
+    - Reading `_layers` to compare two tags of the same repository: it lists every layer the repository has ever had.
+
+    ### Check your work
+
+    Every answer matches what the files say; the registry API (`curl 127.0.0.1:5000/v2/_catalog`) agrees with your repository list.
+  scenario: |
+    The registry container **`reg`** (on `127.0.0.1:5000`) keeps its data in
+    **`/srv/registry`** on this host. Answer from the files on disk:
+
+    1. **`/lab/repos.txt`**: the repository names it stores, one per line, sorted.
+    2. **`/lab/app2.txt`**: the manifest digest (`sha256:…`) that tag **`app:2`** points to.
+    3. **`/lab/shared.txt`**: how many layer blobs **`app:1`** and **`app:2`** have in
+       common.
+    4. **`/lab/blobs.txt`**: how many blobs the registry stores in total.
+
+    Don't change anything in `/srv/registry`.
+  hints:
+    - "`ls /srv/registry/docker/registry/v2/repositories`, and each tag's `current/link` holds its manifest digest."
+    - "The manifest is the blob named by that digest: `blobs/sha256/<first 2 hex>/<hex>/data`. Compare the two manifests' `.layers[].digest`."
+    - "Every blob is a `data` file under `blobs/`."
+  solution: |
+    ```bash
+    R=/srv/registry/docker/registry/v2
+    ls $R/repositories | sort > /lab/repos.txt
+    cat $R/repositories/app/_manifests/tags/2/current/link > /lab/app2.txt
+    m() { d=$(cut -d: -f2 $R/repositories/app/_manifests/tags/$1/current/link); jq -r '.layers[].digest' $R/blobs/sha256/${d:0:2}/$d/data | sort; }
+    comm -12 <(m 1) <(m 2) | wc -l > /lab/shared.txt
+    find $R/blobs -name data | wc -l > /lab/blobs.txt
+    ```
+  setup: |
+    mkdir -p /srv/registry
+    docker run -d --name reg --restart unless-stopped -p 127.0.0.1:5000:5000 -v /srv/registry:/var/lib/registry registry:2 >/dev/null
+    on_reset 'rm -rf /srv/registry'
+    eventually 20 'curl -fs http://127.0.0.1:5000/v2/'
+    t=$(mktemp -d); n=$((RANDOM % 3 + 1))
+    printf 'FROM alpine:3.22\nRUN echo base-%s > /etc/acme-base\n' $RANDOM > $t/base.Dockerfile
+    docker build -q --provenance=false -t kl-base:x -f $t/base.Dockerfile $t >/dev/null
+    for v in 1 2; do
+      { echo 'FROM kl-base:x'; for k in $(seq 1 $n); do echo "RUN echo shared-$k > /etc/shared-$k"; done; echo "RUN echo app-$v-$RANDOM > /etc/app-version"; } > $t/app$v.Dockerfile
+      docker build -q --provenance=false -t 127.0.0.1:5000/app:$v -f $t/app$v.Dockerfile $t >/dev/null
+      docker push -q 127.0.0.1:5000/app:$v >/dev/null
+    done
+    printf 'FROM busybox:1.37\nRUN echo tools-%s > /etc/tools\n' $RANDOM > $t/tools.Dockerfile
+    docker build -q --provenance=false -t 127.0.0.1:5000/ops/tools:1 -f $t/tools.Dockerfile $t >/dev/null
+    docker push -q 127.0.0.1:5000/ops/tools:1 >/dev/null
+    docker rmi -f kl-base:x 127.0.0.1:5000/app:1 127.0.0.1:5000/app:2 127.0.0.1:5000/ops/tools:1 >/dev/null 2>&1
+    rm -rf $t
+    chmod -R a+rX /srv/registry
+    (cd /srv/registry && find . -type f -exec md5sum {} + | sort) > $KL_STATE/disk.md5
+  check: |
+    R=/srv/registry/docker/registry/v2
+    check "/srv/registry is unchanged" '(cd /srv/registry && find . -type f -exec md5sum {} + | sort) | cmp -s - $KL_STATE/disk.md5'
+    ans() { sed 's/[[:space:]]*$//' "$1" 2>/dev/null | grep -v '^$'; }
+    check_eq "/lab/repos.txt" "$(ans /lab/repos.txt)" "$(curl -fs http://127.0.0.1:5000/v2/_catalog | jq -r '.repositories[]' | sort)"
+    check_eq "/lab/app2.txt" "$(ans /lab/app2.txt)" "$(cat $R/repositories/app/_manifests/tags/2/current/link)"
+    m() { d=$(cut -d: -f2 $R/repositories/app/_manifests/tags/$1/current/link); jq -r '.layers[].digest' $R/blobs/sha256/${d:0:2}/$d/data | sort; }
+    check_eq "/lab/shared.txt" "$(ans /lab/shared.txt)" "$(comm -12 <(m 1) <(m 2) | wc -l)"
+    check_eq "/lab/blobs.txt" "$(ans /lab/blobs.txt)" "$(find $R/blobs -name data | wc -l)"
+  solve: |
+    R=/srv/registry/docker/registry/v2
+    ls $R/repositories | sort > /lab/repos.txt
+    ls $R/repositories/ops | sed 's|^|ops/|' >> /lab/repos.txt
+    grep -vx ops /lab/repos.txt | sort > /lab/repos.tmp && mv /lab/repos.tmp /lab/repos.txt
+    cat $R/repositories/app/_manifests/tags/2/current/link > /lab/app2.txt
+    m() { d=$(cut -d: -f2 $R/repositories/app/_manifests/tags/$1/current/link); jq -r '.layers[].digest' $R/blobs/sha256/$(echo $d | cut -c1-2)/$d/data | sort; }
+    m 1 > /tmp/kl-m1; m 2 > /tmp/kl-m2
+    comm -12 /tmp/kl-m1 /tmp/kl-m2 | wc -l > /lab/shared.txt
+    rm -f /tmp/kl-m1 /tmp/kl-m2
+    find $R/blobs -name data | wc -l > /lab/blobs.txt
+
+- id: docker-289
+  title: Image references in full
+  difficulty: 2
+  kind: build
+  tags: [image-references, registries, tags, digests, push]
+  tutorial: |
+    **What you're learning.** How Docker reads an image reference: which part is the registry, which the repository, and what it fills in when you leave something out.
+
+    ### The idea
+
+    ```
+    [REGISTRY/][PATH/]NAME[:TAG][@DIGEST]
+    ```
+
+    | Rule | Example | Full form |
+    |---|---|---|
+    | no registry → Docker Hub | `redis` | `docker.io/library/redis:latest` |
+    | a single name on Docker Hub → `library/` | `redis:7.4-alpine` | `docker.io/library/redis:7.4-alpine` |
+    | no tag (and no digest) → `:latest` | `bitnami/redis` | `docker.io/bitnami/redis:latest` |
+    | the first part is a **registry** only if it has a `.` or a `:` or is `localhost` | `localhost:5000/team/app` | `localhost:5000/team/app:latest` |
+    | otherwise it's a Docker Hub **namespace** | `myhost/app:1` | `docker.io/myhost/app:1` |
+    | a digest pins the content; no `:latest` is added | `reg.example.com/app@sha256:…` | unchanged |
+
+    The repository path can have several levels (`team/sub/app`); the registry stores it as given.
+
+    ### Commands you'll use
+
+    ```bash
+    docker tag report:3 127.0.0.1:5000/finance/reports/report:3
+    docker push 127.0.0.1:5000/finance/reports/report:3
+    curl -s 127.0.0.1:5000/v2/_catalog
+    docker image inspect report:3 --format '{{json .RepoTags}}'
+    ```
+
+    ### Common mistakes
+
+    - `myhost/app`: without a dot or port, `myhost` is a Docker Hub user, not your server.
+    - Assuming `:latest` means "newest": it's just the default tag name.
+    - Writing `docker.io/redis`: the full form adds `library/`.
+
+    ### Check your work
+
+    Each line of `full.txt` follows the rules in the table, and the registry lists `finance/reports/report` with tag `3`.
+  scenario: |
+    1. **`/lab/refs.txt`** lists eight image references from the team's compose files.
+       Write **`/lab/full.txt`** with the **fully qualified** form of each, one per line in
+       the same order: registry, full repository path, and tag (or digest), e.g.
+       `docker.io/library/nginx:latest`.
+    2. Push the local image **`report:3`** to the registry on **`127.0.0.1:5000`** as
+       repository **`finance/reports/report`**, tag **`3`**.
+  hints:
+    - "No registry means `docker.io`; a one-part name on Docker Hub gets `library/`; no tag means `:latest`, unless there's a digest."
+    - "The first part is a registry only with a `.` or `:` in it, or if it's `localhost`."
+    - "2: `docker tag report:3 127.0.0.1:5000/finance/reports/report:3`, then `docker push` it."
+  solution: |
+    ```text
+    docker.io/library/redis:latest
+    docker.io/library/postgres:16-alpine
+    docker.io/bitnami/nginx:latest
+    localhost:5000/team/app:latest
+    ghcr.io/acme/tools/linter:2.1
+    docker.io/buildhost/app:1.0
+    localhost/legacy:latest
+    registry.acme.io/api@sha256:<the digest>
+    ```
+    ```bash
+    docker tag report:3 127.0.0.1:5000/finance/reports/report:3
+    docker push 127.0.0.1:5000/finance/reports/report:3
+    curl -s 127.0.0.1:5000/v2/finance/reports/report/tags/list
+    ```
+  setup: |
+    d=$(head -c32 /dev/urandom | sha256sum | cut -d' ' -f1)
+    lab_file /lab/refs.txt <<EOF
+    redis
+    postgres:16-alpine
+    bitnami/nginx
+    localhost:5000/team/app
+    ghcr.io/acme/tools/linter:2.1
+    buildhost/app:1.0
+    localhost/legacy
+    registry.acme.io/api@sha256:$d
+    EOF
+    cat > $KL_STATE/full <<EOF
+    docker.io/library/redis:latest
+    docker.io/library/postgres:16-alpine
+    docker.io/bitnami/nginx:latest
+    localhost:5000/team/app:latest
+    ghcr.io/acme/tools/linter:2.1
+    docker.io/buildhost/app:1.0
+    localhost/legacy:latest
+    registry.acme.io/api@sha256:$d
+    EOF
+    docker rm -f kl-registry >/dev/null 2>&1
+    docker run -d --name kl-registry --restart unless-stopped -p 127.0.0.1:5000:5000 registry:2 >/dev/null
+    eventually 20 'curl -fs http://127.0.0.1:5000/v2/'
+    printf 'FROM busybox:1.37\nRUN echo "report %s" > /report.txt\nCMD ["cat", "/report.txt"]\n' $RANDOM | docker build -q -t report:3 - >/dev/null
+    docker image inspect report:3 --format '{{.Id}}' > $KL_STATE/report-id
+  check: |
+    check_eq "/lab/full.txt" "$(sed 's/[[:space:]]*$//' /lab/full.txt 2>/dev/null | grep -v '^$')" "$(cat $KL_STATE/full)"
+    check "the registry has finance/reports/report:3" 'curl -fs http://127.0.0.1:5000/v2/finance/reports/report/tags/list | jq -e ".tags | index(\"3\")"'
+    docker rmi -f 127.0.0.1:5000/finance/reports/report:3 >/dev/null 2>&1
+    check "the pushed image is report:3" 'docker pull -q 127.0.0.1:5000/finance/reports/report:3 >/dev/null && [ "$(docker run --rm 127.0.0.1:5000/finance/reports/report:3)" = "$(docker run --rm report:3)" ]'
+  solve: |
+    cat > /lab/full.txt <<'EOF'
+    docker.io/library/redis:latest
+    docker.io/library/postgres:16-alpine
+    docker.io/bitnami/nginx:latest
+    localhost:5000/team/app:latest
+    ghcr.io/acme/tools/linter:2.1
+    docker.io/buildhost/app:1.0
+    localhost/legacy:latest
+    EOF
+    tail -1 /lab/refs.txt >> /lab/full.txt
+    docker tag report:3 127.0.0.1:5000/finance/reports/report:3
+    docker push -q 127.0.0.1:5000/finance/reports/report:3
+
 # ===== Intermediate =====
 
 - id: docker-211
@@ -329,6 +860,330 @@ exercises:
     sed -i "s|--read-only busybox|--read-only --tmpfs $d:rw,size=${n}m busybox|" /lab/start.sh
     sh /lab/start.sh
 
+- id: docker-290
+  title: Read an image archive without loading it
+  difficulty: 3
+  kind: build
+  tags: [image-archive, oci-layout, save, manifests, layers]
+  tutorial: |
+    **What you're learning.** The structure of an image archive (`docker save`), and how to read an image's configuration and files with `tar` and `jq`, without loading it into Docker.
+
+    ### The idea
+
+    `docker save` writes an **OCI image layout**, plus a `manifest.json` for older tools:
+
+    ```
+    vendor.tar
+    ├── oci-layout
+    ├── index.json                 → points to the image manifest by digest
+    ├── manifest.json              → [{ "Config": "blobs/sha256/…", "RepoTags": [...], "Layers": [...] }]
+    └── blobs/sha256/
+        ├── <manifest>             { "config": {digest}, "layers": [{digest}, ...] }
+        ├── <config>               { "config": { "Env": [...], "Entrypoint": [...], "Cmd": [...] }, "rootfs": {...} }
+        └── <layer> ...            each layer is itself a tar of files, usually gzip-compressed
+    ```
+
+    Layers are listed **bottom first**: the last layer is the top one. A file can be in several layers; the **highest** layer that contains it wins.
+
+    ### Commands you'll use
+
+    ```bash
+    tar -tf vendor.tar | head
+    tar -xOf vendor.tar manifest.json | jq .
+    cfg=$(tar -xOf vendor.tar manifest.json | jq -r '.[0].Config')
+    tar -xOf vendor.tar "$cfg" | jq '.config'
+    for l in $(tar -xOf vendor.tar manifest.json | jq -r '.[0].Layers[]'); do
+      echo "== $l"; tar -xOf vendor.tar "$l" | zcat -f | tar -t | grep etc/agent
+    done
+    tar -xOf vendor.tar "$layer" | zcat -f | tar -xO etc/agent/agent.conf
+    ```
+    `tar -xO` writes a member to stdout, so nothing has to be unpacked to disk. A layer read from a pipe needs decompressing first: `zcat -f` handles gzip and passes plain tar through.
+
+    ### Common mistakes
+
+    - `docker load` "just to look": the image would then be on the host, which is what the review wants to avoid.
+    - Taking the file from the first layer that has it: a later layer may have replaced it.
+    - Forgetting the leading path: inside a layer, paths have no leading `/`.
+    - Piping a compressed layer straight into `tar -t`: from a pipe, tar can't guess the compression (`Archive is compressed. Use -z option`).
+
+    ### Check your work
+
+    `docker image ls vendor/agent` is still empty, and the answers match the archive.
+  scenario: |
+    A vendor delivered **`/lab/incoming/vendor.tar`** (`docker save` of their agent
+    image). Policy: nothing gets loaded into Docker before the review. Without loading it,
+    write:
+
+    1. **`/lab/command.txt`**: the command the image runs by default (entrypoint, then
+       command, separated by single spaces);
+    2. **`/lab/endpoint.txt`**: the value of its environment variable **`AGENT_ENDPOINT`**;
+    3. **`/lab/layers.txt`**: how many layers it has;
+    4. **`/lab/agent.conf`**: the file **`/etc/agent/agent.conf`** exactly as a container
+       of this image would see it.
+  hints:
+    - "`tar -xOf /lab/incoming/vendor.tar manifest.json | jq .` names the config blob and the layers."
+    - "The config blob is JSON: `.config.Entrypoint`, `.config.Cmd`, `.config.Env`."
+    - "More than one layer has `etc/agent/agent.conf`. The one in the highest (last-listed) layer is what a container sees."
+  solution: |
+    ```bash
+    T=/lab/incoming/vendor.tar
+    tar -xOf $T manifest.json | jq .
+    cfg=$(tar -xOf $T manifest.json | jq -r '.[0].Config')
+    tar -xOf $T "$cfg" | jq -r '(.config.Entrypoint + .config.Cmd) | join(" ")' > /lab/command.txt
+    tar -xOf $T "$cfg" | jq -r '.config.Env[]' | sed -n 's/^AGENT_ENDPOINT=//p' > /lab/endpoint.txt
+    tar -xOf $T manifest.json | jq '.[0].Layers | length' > /lab/layers.txt
+    for l in $(tar -xOf $T manifest.json | jq -r '.[0].Layers[]'); do
+      tar -xOf $T "$l" | zcat -f | tar -t | grep -qx 'etc/agent/agent.conf' && top=$l
+    done
+    tar -xOf $T "$top" | zcat -f | tar -xO etc/agent/agent.conf > /lab/agent.conf
+    ```
+  setup: |
+    ep="https://collector-$((RANDOM % 90 + 10)).vendor.example/v2"
+    tok=$(head -c8 /dev/urandom | od -An -tx1 | tr -d ' \n')
+    echo "$ep" > $KL_STATE/endpoint
+    t=$(mktemp -d)
+    cat > $t/Dockerfile <<EOF
+    FROM busybox:1.37
+    ENV AGENT_ENDPOINT=$ep AGENT_LOG=info
+    RUN mkdir -p /etc/agent && printf 'token=default\nlevel=debug\n' > /etc/agent/agent.conf
+    RUN mkdir -p /usr/local/bin && printf '#!/bin/sh\nexec sleep 3600\n' > /usr/local/bin/agent && chmod 755 /usr/local/bin/agent
+    RUN printf 'token=$tok\nlevel=info\nendpoint=$ep\n' > /etc/agent/agent.conf
+    RUN echo "built $(date +%F)" > /etc/agent/BUILD
+    ENTRYPOINT ["/usr/local/bin/agent"]
+    CMD ["--config", "/etc/agent/agent.conf", "--once"]
+    EOF
+    docker build -q -t vendor/agent:4.2 $t >/dev/null
+    rm -rf $t
+    docker run --rm --entrypoint cat vendor/agent:4.2 /etc/agent/agent.conf > $KL_STATE/agent.conf
+    docker image inspect vendor/agent:4.2 --format '{{join .Config.Entrypoint " "}} {{join .Config.Cmd " "}}' > $KL_STATE/command
+    docker image inspect vendor/agent:4.2 --format '{{len .RootFS.Layers}}' > $KL_STATE/layers
+    mkdir -p /lab/incoming
+    docker save -o /lab/incoming/vendor.tar vendor/agent:4.2
+    docker rmi -f vendor/agent:4.2 >/dev/null
+    chown -R "$(lab_user):" /lab/incoming
+  check: |
+    check_not "the image was not loaded" 'docker image inspect vendor/agent:4.2'
+    ans() { sed 's/[[:space:]]*$//' "$1" 2>/dev/null | grep -v '^$'; }
+    for f in command endpoint layers; do check_eq "/lab/$f.txt" "$(ans /lab/$f.txt)" "$(cat $KL_STATE/$f)"; done
+    check "/lab/agent.conf is the file a container sees" 'cmp -s /lab/agent.conf $KL_STATE/agent.conf'
+  solve: |
+    T=/lab/incoming/vendor.tar
+    cfg=$(tar -xOf $T manifest.json | jq -r '.[0].Config')
+    tar -xOf $T "$cfg" | jq -r '(.config.Entrypoint + .config.Cmd) | join(" ")' > /lab/command.txt
+    tar -xOf $T "$cfg" | jq -r '.config.Env[]' | sed -n 's/^AGENT_ENDPOINT=//p' > /lab/endpoint.txt
+    tar -xOf $T manifest.json | jq '.[0].Layers | length' > /lab/layers.txt
+    for l in $(tar -xOf $T manifest.json | jq -r '.[0].Layers[]'); do
+      tar -xOf $T "$l" | zcat -f | tar -t | grep -qx 'etc/agent/agent.conf' && top=$l
+    done
+    tar -xOf $T "$top" | zcat -f | tar -xO etc/agent/agent.conf > /lab/agent.conf
+
+- id: docker-291
+  title: Follow a tag to its bytes through the registry API
+  difficulty: 3
+  kind: build
+  tags: [registry-api, manifests, digests, blobs, curl]
+  tutorial: |
+    **What you're learning.** The three requests behind every `docker pull`, made by hand: tag → manifest, manifest → config, manifest → layers, and how each answer is checked against its digest.
+
+    ### The idea
+
+    ```
+    GET /v2/NAME/manifests/TAG      → the manifest (JSON); header Docker-Content-Digest: sha256:…
+    GET /v2/NAME/blobs/CONFIG       → the config (JSON: Env, Cmd, history…)
+    GET /v2/NAME/blobs/LAYER        → a layer (a tar, usually gzip-compressed)
+    ```
+
+    Everything after the tag is **content-addressed**: a blob's name is the sha256 of its bytes, so the client verifies what it got with `sha256sum`. If the hash doesn't match, the pull fails.
+
+    Ask for the manifest formats you understand with an `Accept` header; otherwise an old registry may convert it:
+
+    ```bash
+    A='application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json'
+    curl -s -H "Accept: $A" http://127.0.0.1:5000/v2/web/manifests/2.0 | jq .
+    curl -sI -H "Accept: $A" http://127.0.0.1:5000/v2/web/manifests/2.0 | grep -i docker-content-digest
+    curl -s http://127.0.0.1:5000/v2/web/blobs/sha256:… | jq .config
+    curl -s -o layer.tgz http://127.0.0.1:5000/v2/web/blobs/sha256:… && sha256sum layer.tgz
+    tar -tzf layer.tgz
+    ```
+
+    ### Common mistakes
+
+    - Taking the digest of the pretty-printed manifest: the digest is of the **exact bytes** the registry sends.
+    - Assuming the layers are in top-first order: the last one in the list is the top.
+    - `tar -tf` on a gzip layer without `z` (GNU tar usually detects it anyway).
+
+    ### Check your work
+
+    Each digest you wrote is the `sha256sum` of what you downloaded, and the file you took out of the top layer is the one a container sees.
+  scenario: |
+    The registry on **`127.0.0.1:5000`** holds **`web:2.0`**. Without `docker pull`, using
+    only HTTP requests to the registry:
+
+    1. **`/lab/manifest-digest.txt`**: the digest of the manifest tag `2.0` points to.
+    2. **`/lab/cmd.txt`**: the image's default command (`Cmd` from its config), words
+       separated by single spaces.
+    3. Download the image's **top layer** blob to **`/lab/top-layer.tar.gz`**, and write
+       its digest, which you must verify, to **`/lab/top-layer-digest.txt`**.
+    4. **`/lab/build.txt`**: the file `srv/www/build.txt` from that layer.
+  hints:
+    - "`curl -sI -H 'Accept: application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json' http://127.0.0.1:5000/v2/web/manifests/2.0` returns the digest header."
+    - "The manifest's `.config.digest` is the config blob; `.layers[-1].digest` is the top layer."
+    - "`sha256sum /lab/top-layer.tar.gz` must equal the digest; `tar -xzOf /lab/top-layer.tar.gz srv/www/build.txt`."
+  solution: |
+    ```bash
+    R=http://127.0.0.1:5000/v2/web
+    A='Accept: application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json'
+    curl -sI -H "$A" $R/manifests/2.0 | tr -d '\r' | awk -F': ' 'tolower($1)=="docker-content-digest" {print $2}' > /lab/manifest-digest.txt
+    curl -s -H "$A" $R/manifests/2.0 > /tmp/m.json
+    curl -s $R/blobs/$(jq -r .config.digest /tmp/m.json) | jq -r '.config.Cmd | join(" ")' > /lab/cmd.txt
+    top=$(jq -r '.layers[-1].digest' /tmp/m.json)
+    curl -s -o /lab/top-layer.tar.gz $R/blobs/$top
+    [ "sha256:$(sha256sum /lab/top-layer.tar.gz | cut -d' ' -f1)" = "$top" ] && echo $top > /lab/top-layer-digest.txt
+    tar -xzOf /lab/top-layer.tar.gz srv/www/build.txt > /lab/build.txt
+    ```
+  setup: |
+    docker rm -f kl-registry >/dev/null 2>&1
+    docker run -d --name kl-registry --restart unless-stopped -p 127.0.0.1:5000:5000 registry:2 >/dev/null
+    eventually 20 'curl -fs http://127.0.0.1:5000/v2/'
+    b="build $(head -c6 /dev/urandom | od -An -tx1 | tr -d ' \n') on $(date +%F)"; echo "$b" > $KL_STATE/build
+    port=$((RANDOM % 900 + 8100)); echo "httpd -f -p $port -h /srv/www" > $KL_STATE/cmd
+    t=$(mktemp -d)
+    cat > $t/Dockerfile <<EOF
+    FROM busybox:1.37
+    RUN mkdir -p /srv/www && echo '<h1>web</h1>' > /srv/www/index.html
+    RUN echo '$b' > /srv/www/build.txt
+    CMD ["httpd", "-f", "-p", "$port", "-h", "/srv/www"]
+    EOF
+    docker build -q --provenance=false -t 127.0.0.1:5000/web:2.0 $t >/dev/null && docker push -q 127.0.0.1:5000/web:2.0 >/dev/null
+    docker rmi -f 127.0.0.1:5000/web:2.0 >/dev/null 2>&1; rm -rf $t
+  check: |
+    R=http://127.0.0.1:5000/v2/web
+    A='Accept: application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json'
+    m=$(curl -s -H "$A" $R/manifests/2.0)
+    ans() { sed 's/[[:space:]]*$//' "$1" 2>/dev/null | grep -v '^$'; }
+    md=$(curl -s -o /dev/null -D - -H "$A" $R/manifests/2.0 | tr -d '\r' | awk -F': ' 'tolower($1)=="docker-content-digest" {print $2}')
+    check_eq "/lab/manifest-digest.txt" "$(ans /lab/manifest-digest.txt)" "$md"
+    check_eq "/lab/cmd.txt" "$(ans /lab/cmd.txt)" "$(cat $KL_STATE/cmd)"
+    top=$(jq -r '.layers[-1].digest' <<<"$m")
+    check_eq "/lab/top-layer-digest.txt is the top layer" "$(ans /lab/top-layer-digest.txt)" "$top"
+    check_eq "/lab/top-layer.tar.gz is that blob, byte for byte" "sha256:$(sha256sum /lab/top-layer.tar.gz 2>/dev/null | cut -d' ' -f1)" "$top"
+    check_eq "/lab/build.txt" "$(ans /lab/build.txt)" "$(cat $KL_STATE/build)"
+  solve: |
+    R=http://127.0.0.1:5000/v2/web
+    A='Accept: application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json'
+    curl -sI -H "$A" $R/manifests/2.0 | tr -d '\r' | awk -F': ' 'tolower($1)=="docker-content-digest" {print $2}' > /lab/manifest-digest.txt
+    curl -s -H "$A" $R/manifests/2.0 > /tmp/kl-m.json
+    curl -s $R/blobs/$(jq -r .config.digest /tmp/kl-m.json) | jq -r '.config.Cmd | join(" ")' > /lab/cmd.txt
+    top=$(jq -r '.layers[-1].digest' /tmp/kl-m.json)
+    curl -s -o /lab/top-layer.tar.gz $R/blobs/$top
+    [ "sha256:$(sha256sum /lab/top-layer.tar.gz | cut -d' ' -f1)" = "$top" ] && echo $top > /lab/top-layer-digest.txt
+    tar -xzOf /lab/top-layer.tar.gz srv/www/build.txt > /lab/build.txt
+    rm -f /tmp/kl-m.json
+
+- id: docker-292
+  title: The spec the runtime actually got
+  difficulty: 3
+  kind: build
+  tags: [oci-runtime, runc, capabilities, seccomp, containerd]
+  tutorial: |
+    **What you're learning.** Where to read the exact **OCI runtime spec** Docker handed to `runc` for a container, and why it answers questions `docker inspect` can't.
+
+    ### The idea
+
+    `docker run` flags end up, through containerd, in a `config.json` **bundle** that runc executes. With Docker on containerd, a running container's bundle is at:
+
+    ```
+    /run/containerd/io.containerd.runtime.v2.task/moby/<full container ID>/config.json
+    ```
+
+    | Question | `docker inspect` says | `config.json` says |
+    |---|---|---|
+    | capabilities | only what you **changed** (`CapAdd`, `CapDrop`) | the **effective** set: `.process.capabilities.effective` |
+    | seccomp | `SecurityOpt` if you changed it | the profile: `.linux.seccomp.defaultAction`, `.syscalls` |
+    | mounts | yours | **all** of them, including `/proc`, `/dev/shm`, `/etc/hosts`... |
+    | limits | `HostConfig.PidsLimit`, `Memory` | `.linux.resources.pids.limit`, `.linux.resources.memory.limit` |
+    | root filesystem | `ReadonlyRootfs` | `.root.readonly` |
+
+    By default Docker grants 14 capabilities (`CHOWN, DAC_OVERRIDE, FSETID, FOWNER, MKNOD, NET_RAW, SETGID, SETUID, SETFCAP, SETPCAP, NET_BIND_SERVICE, SYS_CHROOT, KILL, AUDIT_WRITE`); `--cap-drop` and `--cap-add` change that set.
+
+    The directory is root's: use `sudo`.
+
+    ### Commands you'll use
+
+    ```bash
+    id=$(docker inspect -f '{{.Id}}' web)
+    B=/run/containerd/io.containerd.runtime.v2.task/moby/$id
+    sudo jq '.process.capabilities.effective' $B/config.json
+    sudo jq '.linux.resources' $B/config.json
+    sudo jq -r '.mounts[].destination' $B/config.json
+    sudo jq '{root: .root, seccomp: .linux.seccomp.defaultAction}' $B/config.json
+    ```
+
+    ### Common mistakes
+
+    - Using the short ID: the directory has the full 64-character ID.
+    - Counting `bounding` instead of `effective` capabilities.
+    - Looking for a stopped container's bundle: it exists only while the container runs.
+
+    ### Check your work
+
+    Each answer matches `config.json` of the running container.
+  scenario: |
+    Two containers, **`gate`** and **`worker`**, were started by a script nobody can find.
+    Security wants to know what the runtime really enforces. From each container's OCI
+    runtime spec (`config.json`), write:
+
+    1. **`/lab/gate-caps.txt`**: `gate`'s **effective** capabilities, one per line, sorted.
+    2. **`/lab/gate-readonly.txt`**: whether `gate`'s root filesystem is read-only (`true`
+       or `false`).
+    3. **`/lab/worker-caps-count.txt`**: how many effective capabilities `worker` has.
+    4. **`/lab/worker-pids.txt`**: `worker`'s limit on the number of processes.
+    5. **`/lab/worker-tmpfs.txt`**: the destination of `worker`'s **tmpfs** mount that you
+       didn't get from Docker's defaults (the one the script asked for).
+  hints:
+    - "The bundle is `/run/containerd/io.containerd.runtime.v2.task/moby/<full ID>/config.json`; read it with `sudo jq`."
+    - "`.process.capabilities.effective`, `.root.readonly`, `.linux.resources.pids.limit`, and `.mounts[] | select(.type == \"tmpfs\")`."
+    - "Docker itself adds tmpfs mounts such as `/dev` and `/dev/shm`... compare with a plain container's spec."
+  solution: |
+    ```bash
+    spec() { sudo cat /run/containerd/io.containerd.runtime.v2.task/moby/$(docker inspect -f '{{.Id}}' $1)/config.json; }
+    spec gate | jq -r '.process.capabilities.effective[]' | sort > /lab/gate-caps.txt
+    spec gate | jq '.root.readonly // false' > /lab/gate-readonly.txt
+    spec worker | jq '.process.capabilities.effective | length' > /lab/worker-caps-count.txt
+    spec worker | jq '.linux.resources.pids.limit' > /lab/worker-pids.txt
+    spec worker | jq -r '.mounts[] | select(.type == "tmpfs") | .destination'
+    # /dev, /dev/shm ... and the one the script added:
+    echo /var/cache/worker > /lab/worker-tmpfs.txt
+    ```
+  setup: |
+    caps=(CHOWN DAC_OVERRIDE FOWNER KILL SETGID SETUID NET_BIND_SERVICE)
+    add=($(printf '%s\n' "${caps[@]}" | shuf | head -2))
+    drop=($(printf '%s\n' NET_RAW MKNOD SETFCAP SETPCAP AUDIT_WRITE SYS_CHROOT | shuf | head -$((RANDOM % 3 + 2))))
+    pids=$(( (RANDOM % 9 + 2) * 25 )); tmp=/var/cache/$(printf '%s\n' worker jobs spool | shuf | head -1)
+    ro=$(printf '%s\n' true false | shuf | head -1)
+    a=(); for c in "${add[@]}"; do a+=(--cap-add "$c"); done
+    d=(); for c in "${drop[@]}"; do d+=(--cap-drop "$c"); done
+    r=(); [ $ro = true ] && r=(--read-only --tmpfs /tmp)
+    docker run -d --name gate --cap-drop ALL "${a[@]}" "${r[@]}" busybox:1.37 sleep infinity >/dev/null
+    docker run -d --name worker "${d[@]}" --pids-limit $pids --tmpfs $tmp:size=16m busybox:1.37 sleep infinity >/dev/null
+    echo "$tmp" > $KL_STATE/tmpfs
+  check: |
+    spec() { cat /run/containerd/io.containerd.runtime.v2.task/moby/$(c_get $1 '{{.Id}}')/config.json 2>/dev/null; }
+    ans() { sed 's/[[:space:]]*$//' "$1" 2>/dev/null | grep -v '^$'; }
+    check "gate and worker are running" 'c_running gate && c_running worker'
+    check_eq "/lab/gate-caps.txt" "$(ans /lab/gate-caps.txt | sort)" "$(spec gate | jq -r '.process.capabilities.effective[]' | sort)"
+    check_eq "/lab/gate-readonly.txt" "$(ans /lab/gate-readonly.txt)" "$(spec gate | jq '.root.readonly // false')"
+    check_eq "/lab/worker-caps-count.txt" "$(ans /lab/worker-caps-count.txt)" "$(spec worker | jq '.process.capabilities.effective | length')"
+    check_eq "/lab/worker-pids.txt" "$(ans /lab/worker-pids.txt)" "$(spec worker | jq '.linux.resources.pids.limit')"
+    check_eq "/lab/worker-tmpfs.txt" "$(ans /lab/worker-tmpfs.txt)" "$(cat $KL_STATE/tmpfs)"
+  solve: |
+    spec() { sudo cat /run/containerd/io.containerd.runtime.v2.task/moby/$(docker inspect -f '{{.Id}}' $1)/config.json; }
+    spec gate | jq -r '.process.capabilities.effective[]' | sort > /lab/gate-caps.txt
+    spec gate | jq '.root.readonly // false' > /lab/gate-readonly.txt
+    spec worker | jq '.process.capabilities.effective | length' > /lab/worker-caps-count.txt
+    spec worker | jq '.linux.resources.pids.limit' > /lab/worker-pids.txt
+    spec worker | jq -r '.mounts[] | select(.type == "tmpfs") | .destination' | grep '^/var/cache/' > /lab/worker-tmpfs.txt
+
 # ===== Advanced =====
 
 - id: docker-215
@@ -493,6 +1348,297 @@ exercises:
     # --- part 3: The job that keeps coming back ---
     n=$(awk -F': ' '{print $2}' /lab/policy.txt)
     docker update --restart "on-failure:$n" import
+
+- id: docker-293
+  title: Push an image with nothing but curl
+  difficulty: 4
+  kind: build
+  tags: [registry-api, push, blobs, manifests, oci-layout, curl]
+  tutorial: |
+    **What you're learning.** What `docker push` does on the wire: upload every blob, then the manifest that names them. Doing it by hand is how you publish from a machine without Docker, and how you debug a push that fails half-way.
+
+    ### The idea
+
+    An image is a manifest plus the blobs it names (a config and the layers). A push:
+
+    ```
+    for each blob (config, layers):
+      HEAD  /v2/NAME/blobs/DIGEST                 200 → already there, skip
+      POST  /v2/NAME/blobs/uploads/               202, Location: /v2/NAME/blobs/uploads/<uuid>?_state=…
+      PUT   <Location>&digest=DIGEST  (body = the blob)   201 Created
+    then
+      PUT   /v2/NAME/manifests/TAG   Content-Type: <the manifest's mediaType>   (body = the manifest)   201
+    ```
+
+    The registry checks every upload against its digest, and refuses a manifest that names a blob it doesn't have (`MANIFEST_BLOB_UNKNOWN`). Upload **blobs first, manifest last**.
+
+    The `Location` header may be a path or a full URL, and already has a `?`: append the digest with `&digest=`.
+
+    In an OCI layout (an unpacked `docker save`), `index.json` points to the manifest, and every blob is a file `blobs/sha256/<hex>`:
+
+    ```bash
+    m=$(jq -r '.manifests[0].digest' index.json)          # sha256:…
+    jq . blobs/sha256/${m#sha256:}                          # config + layers, each with digest
+    ```
+
+    If `index.json` points to an **image index** instead (`mediaType` …`image.index.v1+json`: a multi-platform image, or one with build attestations), the index lists one manifest per platform; push each of those first, then the index. This release has a single manifest.
+
+    ### Commands you'll use
+
+    ```bash
+    loc=$(curl -s -o /dev/null -D - -X POST "$REG/v2/$NAME/blobs/uploads/" | tr -d '\r' | awk -F': ' 'tolower($1)=="location" {print $2}')
+    case $loc in http*) ;; *) loc="$REG$loc" ;; esac
+    curl -s -X PUT -H 'Content-Type: application/octet-stream' --data-binary @blobs/sha256/$hex "$loc&digest=sha256:$hex"
+    curl -s -X PUT -H "Content-Type: $(jq -r .mediaType blobs/sha256/$mhex)" --data-binary @blobs/sha256/$mhex "$REG/v2/$NAME/manifests/$TAG"
+    ```
+
+    ### Common mistakes
+
+    - `--data` instead of `--data-binary`: curl strips newlines and the digest no longer matches.
+    - Re-serializing the manifest with `jq`: different bytes, different digest. Upload the file as it is.
+    - Pushing the manifest before its blobs.
+
+    ### Check your work
+
+    `push.sh` publishes the layout to a fresh registry, and `docker pull` of the result runs.
+  scenario: |
+    The release machine has no Docker, only `curl` and `jq`. The release is an OCI layout
+    in **`/lab/release/`** (an unpacked `docker save`: `index.json` and `blobs/`).
+
+    Write **`/lab/push.sh`** that uploads that image to a registry as
+    **`release/app:3.1`**, using only `curl` and `jq` (no `docker`, `skopeo`, `crane`...).
+    The registry address comes from the environment variable **`REGISTRY`** (for example
+    `http://127.0.0.1:5000`).
+
+    A registry is running on `http://127.0.0.1:5000` to try it. The check runs your script
+    against a **fresh, empty** registry and then pulls and runs the image.
+  hints:
+    - "`jq -r '.manifests[0].digest' /lab/release/index.json` is the manifest; the manifest names `.config.digest` and `.layers[].digest`; each is a file under `blobs/sha256/`."
+    - "Per blob: `POST $REGISTRY/v2/release/app/blobs/uploads/` → read the `Location` header → `PUT` the file to `Location&digest=sha256:…` with `--data-binary @file`."
+    - "Last: `PUT $REGISTRY/v2/release/app/manifests/3.1` with the manifest file as body and its `mediaType` as `Content-Type`."
+  solution: |
+    ```sh
+    #!/bin/sh
+    # /lab/push.sh: upload the OCI layout in /lab/release as release/app:3.1
+    set -eu
+    REG=${REGISTRY:?set REGISTRY, e.g. http://127.0.0.1:5000}
+    NAME=release/app TAG=3.1 L=/lab/release
+    blob() { echo "$L/blobs/sha256/${1#sha256:}"; }
+    m=$(jq -r '.manifests[0].digest' $L/index.json)
+    for d in $(jq -r '.config.digest, .layers[].digest' "$(blob $m)"); do
+      if curl -fsI "$REG/v2/$NAME/blobs/$d" >/dev/null 2>&1; then continue; fi
+      loc=$(curl -fs -o /dev/null -D - -X POST "$REG/v2/$NAME/blobs/uploads/" | tr -d '\r' | awk -F': ' 'tolower($1)=="location" {print $2}')
+      case $loc in http*) ;; *) loc="$REG$loc" ;; esac
+      case $loc in *\?*) sep='&' ;; *) sep='?' ;; esac
+      curl -fs -o /dev/null -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$(blob $d)" "$loc${sep}digest=$d"
+    done
+    curl -fs -o /dev/null -X PUT -H "Content-Type: $(jq -r .mediaType "$(blob $m)")" \
+      --data-binary @"$(blob $m)" "$REG/v2/$NAME/manifests/$TAG"
+    echo "pushed $NAME:$TAG ($m)"
+    ```
+  setup: |
+    docker rm -f kl-registry >/dev/null 2>&1
+    docker run -d --name kl-registry --restart unless-stopped -p 127.0.0.1:5000:5000 registry:2 >/dev/null
+    eventually 20 'curl -fs http://127.0.0.1:5000/v2/'
+    msg="release 3.1 ($(head -c6 /dev/urandom | od -An -tx1 | tr -d ' \n'))"; echo "$msg" > $KL_STATE/msg
+    t=$(mktemp -d)
+    printf 'FROM busybox:1.37\nRUN echo "%s" > /release.txt\nRUN mkdir -p /opt/app && head -c 300000 /dev/urandom > /opt/app/data.bin\nCMD ["cat", "/release.txt"]\n' "$msg" > $t/Dockerfile
+    docker build -q --provenance=false -t kl-release:3.1 $t >/dev/null
+    mkdir -p /lab/release
+    docker save kl-release:3.1 | tar -x -C /lab/release
+    docker rmi -f kl-release:3.1 >/dev/null; rm -rf $t
+    chown -R "$(lab_user):" /lab/release
+  check: |
+    check "/lab/push.sh exists" 'test -s /lab/push.sh'
+    check_not "push.sh uses no docker/skopeo/crane/regctl/oras" 'grep -Ev "^[[:space:]]*#" /lab/push.sh | grep -qwE "docker|skopeo|crane|regctl|oras|podman|buildah"'
+    docker rm -f kl-fresh-registry >/dev/null 2>&1
+    on_reset 'docker rm -f kl-fresh-registry >/dev/null 2>&1'
+    docker run -d --name kl-fresh-registry -p 127.0.0.1:5002:5000 registry:2 >/dev/null
+    eventually 20 'curl -fs http://127.0.0.1:5002/v2/'
+    check "push.sh uploads to a fresh registry" 'su "$(lab_user)" -c "REGISTRY=http://127.0.0.1:5002 sh /lab/push.sh" >/dev/null 2>&1'
+    check "the registry lists release/app:3.1" 'curl -fs http://127.0.0.1:5002/v2/release/app/tags/list | jq -e ".tags | index(\"3.1\")"'
+    docker rmi -f 127.0.0.1:5002/release/app:3.1 >/dev/null 2>&1
+    docker pull -q 127.0.0.1:5002/release/app:3.1 >/dev/null 2>&1
+    check_eq "the pulled image runs" "$(docker run --rm --pull=never 127.0.0.1:5002/release/app:3.1 2>&1)" "$(cat $KL_STATE/msg)"
+    docker rmi -f 127.0.0.1:5002/release/app:3.1 >/dev/null 2>&1; docker rm -f kl-fresh-registry >/dev/null 2>&1
+  solve: |
+    cat > /lab/push.sh <<'EOF'
+    #!/bin/sh
+    # upload the OCI layout in /lab/release as release/app:3.1
+    set -eu
+    REG=${REGISTRY:?set REGISTRY, e.g. http://127.0.0.1:5000}
+    NAME=release/app TAG=3.1 L=/lab/release
+    blob() { echo "$L/blobs/sha256/${1#sha256:}"; }
+    m=$(jq -r '.manifests[0].digest' $L/index.json)
+    for d in $(jq -r '.config.digest, .layers[].digest' "$(blob $m)"); do
+      if curl -fsI "$REG/v2/$NAME/blobs/$d" >/dev/null 2>&1; then continue; fi
+      loc=$(curl -fs -o /dev/null -D - -X POST "$REG/v2/$NAME/blobs/uploads/" | tr -d '\r' | awk -F': ' 'tolower($1)=="location" {print $2}')
+      case $loc in http*) ;; *) loc="$REG$loc" ;; esac
+      case $loc in *\?*) sep='&' ;; *) sep='?' ;; esac
+      curl -fs -o /dev/null -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$(blob $d)" "$loc${sep}digest=$d"
+    done
+    curl -fs -o /dev/null -X PUT -H "Content-Type: $(jq -r .mediaType "$(blob $m)")" \
+      --data-binary @"$(blob $m)" "$REG/v2/$NAME/manifests/$TAG"
+    echo "pushed $NAME:$TAG ($m)"
+    EOF
+    chmod 755 /lab/push.sh
+    REGISTRY=http://127.0.0.1:5000 sh /lab/push.sh
+
+- id: docker-294
+  title: The registry blob that went bad
+  difficulty: 4
+  kind: fix
+  tags: [registry, storage, digests, corruption, recovery]
+  tutorial: |
+    **What you're learning.** How content addressing exposes a corrupted blob, how to find it and everything that depends on it, and why simply pushing again doesn't fix it.
+
+    ### The idea
+
+    Every blob in the registry is stored under its sha256 (docker-288). If the bytes on disk change (a bad disk, a botched restore), the name no longer matches the content, and clients refuse it:
+
+    ```text
+    failed to register layer: ... unexpected EOF            (or)
+    filesystem layer verification failed for digest sha256:…
+    ```
+
+    **Finding it** is a loop over the blobs: recompute each one's sha256 and compare it with its directory name.
+
+    ```bash
+    R=/srv/registry/docker/registry/v2
+    for f in $(sudo find $R/blobs -name data); do
+      d=$(basename $(dirname $f)); [ "$(sudo sha256sum $f | cut -c1-64)" = "$d" ] || echo "BAD $d"
+    done
+    ```
+
+    **Who's affected**: every manifest whose `layers` (or `config`) names that digest, in every repository; blobs are shared.
+
+    **Why a re-push doesn't help.** Before uploading, `docker push` asks `HEAD /v2/NAME/blobs/DIGEST`. The bad file still exists, so the registry answers 200 and the client skips it. Remove the bad blob's directory first, **restart the registry** (it caches what blobs it has), then push the good images again.
+
+    ### Commands you'll use
+
+    ```bash
+    docker pull 127.0.0.1:5000/api:1.9
+    sudo rm -rf $R/blobs/sha256/${d:0:2}/$d
+    docker restart reg
+    docker push 127.0.0.1:5000/api:1.9
+    ```
+
+    ### Common mistakes
+
+    - Deleting the whole repository: the other tags were fine.
+    - Re-pushing without removing the bad blob: "Layer already exists", and the pull still fails.
+    - Forgetting the restart: the registry's cache still believes the blob is there.
+
+    ### Check your work
+
+    No blob's content differs from its name, and every tag pulls and runs on a host that doesn't have it.
+  scenario: |
+    Since last night's storage incident, some pulls from the registry **`reg`**
+    (`127.0.0.1:5000`, data in **`/srv/registry`**) fail with a verification error. The
+    build host (this one) still has the good images locally, tagged
+    `127.0.0.1:5000/...`.
+
+    1. Find the corrupted blob and write its digest (`sha256:…`) to
+       **`/lab/bad-blob.txt`**.
+    2. Write every affected tag, one per line as `REPOSITORY:TAG`, to
+       **`/lab/affected.txt`**.
+    3. Repair the registry so every tag pulls again. Keep every repository and tag, don't
+       wipe the registry, and keep the build host's images.
+  hints:
+    - "Recompute each blob's sha256 and compare it with the directory it's in: `blobs/sha256/<2>/<digest>/data`."
+    - "Affected tags: every manifest (in `repositories/*/_manifests/tags/*/current/link`) whose layers include the bad digest; repositories can be nested."
+    - "`docker push` skips a blob the registry says it has. Remove the bad blob's directory, `docker restart reg`, then push the affected tags again."
+  solution: |
+    ```bash
+    R=/srv/registry/docker/registry/v2
+    for f in $(sudo find $R/blobs -name data); do
+      d=$(basename $(dirname $f)); [ "$(sudo sha256sum $f | cut -c1-64)" = "$d" ] || echo sha256:$d
+    done > /lab/bad-blob.txt
+    bad=$(cat /lab/bad-blob.txt)
+    cd $R/repositories
+    for link in $(sudo find . -path '*/_manifests/tags/*/current/link'); do
+      repo=${link#./}; repo=${repo%%/_manifests/*}; tag=$(echo $link | awk -F/ '{print $(NF-2)}')
+      m=$(sudo cat $link | cut -d: -f2)
+      sudo jq -r '.config.digest, .layers[].digest' $R/blobs/sha256/${m:0:2}/$m/data | grep -qx $bad && echo $repo:$tag
+    done | sort > /lab/affected.txt
+    h=${bad#sha256:}; sudo rm -rf $R/blobs/sha256/${h:0:2}/$h
+    docker restart reg
+    for t in $(cat /lab/affected.txt); do docker push 127.0.0.1:5000/$t; done
+    ```
+  setup: |
+    mkdir -p /srv/registry
+    docker run -d --name reg --restart unless-stopped -p 127.0.0.1:5000:5000 -v /srv/registry:/var/lib/registry registry:2 >/dev/null
+    on_reset 'rm -rf /srv/registry'
+    eventually 20 'curl -fs http://127.0.0.1:5000/v2/'
+    t=$(mktemp -d)
+    printf 'FROM alpine:3.22\nRUN echo common-%s > /etc/common && head -c 400000 /dev/urandom > /opt/common.bin\n' $RANDOM > $t/common.Dockerfile
+    docker build -q --provenance=false -t kl-common:x -f $t/common.Dockerfile $t >/dev/null
+    printf 'FROM alpine:3.22\nRUN echo api-1.8 > /etc/version\nCMD ["cat", "/etc/version"]\n' > $t/a18.Dockerfile
+    printf 'FROM kl-common:x\nRUN echo api-1.9 > /etc/version\nCMD ["cat", "/etc/version"]\n' > $t/a19.Dockerfile
+    printf 'FROM kl-common:x\nRUN echo worker-2 > /etc/version\nCMD ["cat", "/etc/version"]\n' > $t/w2.Dockerfile
+    printf 'FROM busybox:1.37\nRUN echo tools-1 > /etc/version\nCMD ["cat", "/etc/version"]\n' > $t/t1.Dockerfile
+    for x in "api:1.8 a18" "api:1.9 a19" "jobs/worker:2 w2" "ops/tools:1 t1"; do
+      set -- $x
+      docker build -q --provenance=false -t 127.0.0.1:5000/$1 -f $t/$2.Dockerfile $t >/dev/null
+      docker push -q 127.0.0.1:5000/$1 >/dev/null
+    done
+    rm -rf $t
+    # corrupt the layer that kl-common added: shared by api:1.9 and jobs/worker:2
+    layer=$(docker image inspect kl-common:x --format '{{json .RootFS.Layers}}' | jq -r '.[-1]')
+    R=/srv/registry/docker/registry/v2
+    bad=""
+    for m in $(cat $R/repositories/api/_manifests/tags/1.9/current/link | cut -d: -f2); do
+      for d in $(jq -r '.layers[].digest' $R/blobs/sha256/${m:0:2}/$m/data); do
+        h=${d#sha256:}
+        # the compressed layer whose uncompressed content is kl-common's top layer
+        [ "sha256:$(gzip -dc $R/blobs/sha256/${h:0:2}/$h/data 2>/dev/null | sha256sum | cut -c1-64)" = "$layer" ] && bad=$d
+      done
+    done
+    echo "$bad" > $KL_STATE/bad
+    printf 'api:1.9\njobs/worker:2\n' > $KL_STATE/affected
+    h=${bad#sha256:}; f=$R/blobs/sha256/${h:0:2}/$h/data
+    size=$(stat -c %s $f); printf 'CORRUPTED' | dd of=$f bs=1 seek=$((size / 2)) conv=notrunc 2>/dev/null
+    docker rmi -f kl-common:x >/dev/null 2>&1
+    chmod -R a+rX /srv/registry
+  check: |
+    R=/srv/registry/docker/registry/v2
+    ans() { sed 's/[[:space:]]*$//' "$1" 2>/dev/null | grep -v '^$'; }
+    check_eq "/lab/bad-blob.txt" "$(ans /lab/bad-blob.txt)" "$(cat $KL_STATE/bad)"
+    check_eq "/lab/affected.txt" "$(ans /lab/affected.txt | sort)" "$(cat $KL_STATE/affected)"
+    bad=0
+    for f in $(find $R/blobs -name data); do
+      [ "$(sha256sum $f | cut -c1-64)" = "$(basename $(dirname $f))" ] || bad=$((bad + 1))
+    done
+    check_eq "no blob differs from its digest" "$bad" "0"
+    # what a pull does: manifest, then every blob, each checked against its digest
+    A='Accept: application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json'
+    for t in api:1.8 api:1.9 jobs/worker:2 ops/tools:1; do
+      repo=${t%%:*}; tag=${t#*:}; ok=yes
+      m=$(curl -fs -H "$A" http://127.0.0.1:5000/v2/$repo/manifests/$tag) || ok=no
+      for d in $(jq -r '.config.digest, .layers[].digest' <<<"$m" 2>/dev/null); do
+        [ "sha256:$(curl -fs http://127.0.0.1:5000/v2/$repo/blobs/$d | sha256sum | cut -c1-64)" = "$d" ] || ok=no
+      done
+      [ -n "$m" ] || ok=no
+      check "$t pulls cleanly (every blob matches its digest)" '[ $ok = yes ]'
+    done
+    for t in api:1.8 api:1.9 jobs/worker:2 ops/tools:1; do
+      check "the build host still has 127.0.0.1:5000/$t" 'docker image inspect 127.0.0.1:5000/$t'
+    done
+  solve: |
+    R=/srv/registry/docker/registry/v2
+    for f in $(sudo find $R/blobs -name data); do
+      d=$(basename $(dirname $f)); [ "$(sudo sha256sum $f | cut -c1-64)" = "$d" ] || echo sha256:$d
+    done > /lab/bad-blob.txt
+    bad=$(cat /lab/bad-blob.txt)
+    for link in $(cd $R/repositories && sudo find . -path '*/_manifests/tags/*/current/link'); do
+      repo=${link#./}; repo=${repo%%/_manifests/*}; tag=$(echo $link | awk -F/ '{print $(NF-2)}')
+      m=$(sudo cat $R/repositories/$link | cut -d: -f2)
+      sudo jq -r '.config.digest, .layers[].digest' $R/blobs/sha256/$(echo $m | cut -c1-2)/$m/data | grep -qx $bad && echo $repo:$tag
+    done | sort > /lab/affected.txt
+    h=${bad#sha256:}; sudo rm -rf $R/blobs/sha256/$(echo $h | cut -c1-2)/$h
+    docker restart reg >/dev/null
+    for i in $(seq 1 20); do curl -fs http://127.0.0.1:5000/v2/ >/dev/null && break; sleep 1; done
+    for t in $(cat /lab/affected.txt); do docker push -q 127.0.0.1:5000/$t; done
 
 # ===== Capstone: a real-world lab =====
 
