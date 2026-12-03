@@ -119,3 +119,19 @@ func TestPartsAndWrite(t *testing.T) {
 		t.Error("an unknown track should be an error")
 	}
 }
+
+func TestWrapCode(t *testing.T) {
+	in := "<p>x</p><pre><code class=\"language-bash\">echo a\n\n  echo &lt;b&gt;\n</code></pre><pre><code>plain\n</code></pre>"
+	got := wrapCode(in)
+	for _, want := range []string{
+		`<pre class="code" data-lang="bash"><code><span class="ln">echo a</span><span class="ln"> </span><span class="ln">  echo &lt;b&gt;</span></code></pre>`,
+		`<pre class="code"><code><span class="ln">plain</span></code></pre>`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in:\n%s", want, got)
+		}
+	}
+	if strings.Contains(css, "overflow-x") {
+		t.Error("the stylesheet scrolls sideways somewhere (overflow-x)")
+	}
+}
