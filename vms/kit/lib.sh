@@ -88,6 +88,29 @@ on_reset() {
   printf '%s\n' "$*" >>"$KL_STATE/cleanup.d/$(date +%s%N).sh"
 }
 
+# kl_mark_running -> remember the containers the exercise setup left running
+# (called after every setup), so kl_resume can bring them back after a reboot.
+kl_mark_running() {
+  docker ps -q --no-trunc >"$KL_STATE/running.ids" 2>/dev/null || return 0
+  on_reset 'rm -f /var/lib/kubelab/running.ids'
+}
+
+# kl_resume -> after the VM booted again: start the setup's containers that the
+# shutdown stopped (those without a restart policy stay down otherwise).
+kl_resume() {
+  [ -s "$KL_STATE/running.ids" ] || return 0
+  eventually 60 'docker info' || return 1
+  local id n
+  while read -r id; do
+    [ -n "$id" ] || continue
+    [ "$(docker inspect -f '{{.State.Running}}' "$id" 2>/dev/null)" = false ] || continue
+    n=$(docker inspect -f '{{.Name}}' "$id" 2>/dev/null)
+    docker start "$id" >/dev/null 2>&1 && echo "restarted ${n#/}" || echo "could not restart ${n#/}" >&2
+  done <"$KL_STATE/running.ids"
+  [ -s "$KL_STATE/resume-note" ] && echo "note: $(cat "$KL_STATE/resume-note")"
+  return 0
+}
+
 # ---------- network namespace helpers ----------
 # netns_new NAME... -> create namespaces with lo up; removed on reset
 netns_new() {
@@ -255,9 +278,24 @@ frr_ping6() { docker exec "$1" ping -6 -c1 -W1 "$2" >/dev/null 2>&1; }
 # ---------- AWS emulator helper ----------
 # moto_start -> run the emulator on 127.0.0.1:5000 and install an `aws` command
 # that talks to it. The CLI runs in a container that can only see /lab.
+# The emulator keeps everything in memory, so it records every request under
+# $KL_STATE/moto and replays them when the container starts again (after the VM
+# rebooted): the lab's tables, buckets and queues come back.
+MOTO_BOOT='moto_server -H 127.0.0.1 -p 5000 & pid=$!
+trap "kill \$pid" TERM INT
+if [ -s /rec/requests.jsonl ]; then
+  i=0
+  until wget -qO- --post-data= http://127.0.0.1:5000/moto-api/recorder/replay-recording >/dev/null 2>&1 || [ $i -ge 60 ]; do
+    i=$((i+1)); sleep 1
+  done
+fi
+wait $pid'
 moto_start() {
   docker rm -f kl-moto >/dev/null 2>&1 || true
-  docker run -d --name kl-moto --network host motoserver/moto:5.2.4 -H 127.0.0.1 -p 5000 >/dev/null
+  rm -rf "$KL_STATE/moto" && mkdir -p "$KL_STATE/moto"
+  docker run -d --name kl-moto --network host --restart unless-stopped \
+    -e MOTO_ENABLE_RECORDING=1 -e MOTO_RECORDER_FILEPATH=/rec/requests.jsonl -v "$KL_STATE/moto:/rec" \
+    --entrypoint sh motoserver/moto:5.2.4 -c "$MOTO_BOOT" >/dev/null
   cat >/usr/local/bin/aws <<'WRAP'
 #!/bin/bash
 exec docker run --rm -i --network host \
@@ -265,7 +303,7 @@ exec docker run --rm -i --network host \
   -e AWS_DEFAULT_REGION=us-east-1 -e AWS_PAGER= -v /lab:/lab -w /lab amazon/aws-cli:2.39.0 "$@"
 WRAP
   chmod 755 /usr/local/bin/aws
-  on_reset 'rm -f /usr/local/bin/aws'
+  on_reset 'rm -f /usr/local/bin/aws; rm -rf /var/lib/kubelab/moto'
   eventually 30 'curl -fsS -m 2 http://127.0.0.1:5000/moto-api/ >/dev/null'
 }
 
@@ -275,8 +313,12 @@ WRAP
 moto_start_iam() {
   local k s doc='{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}'
   docker rm -f kl-moto >/dev/null 2>&1 || true
-  docker run -d --name kl-moto --network host -e INITIAL_NO_AUTH_ACTION_COUNT=3 \
+  # No replay here: the access keys IAM hands out are random, so replayed calls
+  # would be signed with keys that no longer exist. kl_resume says so instead.
+  docker run -d --name kl-moto --network host --restart unless-stopped -e INITIAL_NO_AUTH_ACTION_COUNT=3 \
     motoserver/moto:5.2.4 -H 127.0.0.1 -p 5000 >/dev/null
+  echo "the IAM emulator starts empty after the VM restarted: start this exercise again to get its users and keys back" >"$KL_STATE/resume-note"
+  on_reset 'rm -f /var/lib/kubelab/resume-note'
   cat >/usr/local/bin/aws <<'WRAP'
 #!/bin/bash
 exec docker run --rm -i --network host -e AWS_ENDPOINT_URL=http://127.0.0.1:5000 \

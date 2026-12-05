@@ -267,10 +267,14 @@ func (m *Manager) ensure(ctx context.Context, env Env, log io.Writer) error {
 	// Create + start every VM in parallel (image download / apt install dominate).
 	var wg sync.WaitGroup
 	errs := make([]error, len(env.VMs))
+	booted := false // an existing VM started again: its lab may need resuming
 	for i, vm := range env.VMs {
 		st := all[vm.Name].Status
 		if st == "Running" {
 			continue
+		}
+		if st != "" {
+			booted = true
 		}
 		m.setClean(env, false) // a boot or a fresh VM goes through reset again
 		wg.Add(1)
@@ -335,6 +339,9 @@ func (m *Manager) ensure(ctx context.Context, env Env, log io.Writer) error {
 		}
 	}
 	if m.ready(ctx, env.Primary()) {
+		if booted && !fromBase {
+			m.resume(ctx, env, log)
+		}
 		return nil
 	}
 	// Images cached on this computer by an earlier build go in first, so the
@@ -656,6 +663,23 @@ func (m *Manager) reset(ctx context.Context, env Env, log io.Writer) error {
 	return err
 }
 
+// hasDocker says whether env's labs run on Docker (k8s nodes use containerd).
+func hasDocker(env Env) bool {
+	return env.Profile == exercise.ProfileDocker || env.Profile == exercise.ProfileOffsec
+}
+
+// resume brings back, after its VM booted again, the containers the exercise
+// setup had running: Docker only restarts those with a restart policy.
+func (m *Manager) resume(ctx context.Context, env Env, log io.Writer) {
+	if !hasDocker(env) {
+		return
+	}
+	fmt.Fprintf(log, "==> resuming the lab on %s\n", env.Title)
+	if _, err := m.root(ctx, env.Primary(), "source /opt/kubelab/lib.sh\nkl_resume", nil, log); err != nil {
+		fmt.Fprintf(log, "==> could not resume every service (%v): start the exercise again if it misbehaves\n", err)
+	}
+}
+
 // Stop shuts the environment's VMs down.
 func (m *Manager) Stop(ctx context.Context, env Env, log io.Writer) error {
 	m.mu.Lock()
@@ -891,6 +915,9 @@ func (m *Manager) Start(ctx context.Context, ex *exercise.Exercise, log io.Write
 	}
 	if ex.Destructive {
 		m.SetTainted(env, true)
+	}
+	if hasDocker(env) { // what kl_resume starts again after a reboot
+		_, _ = m.root(ctx, env.Primary(), "source /opt/kubelab/lib.sh\nkl_mark_running", nil, io.Discard)
 	}
 	if ex.Notebook { // the notebook the check runs: written fresh by every start
 		nb := exercise.StarterNotebook(ex)
