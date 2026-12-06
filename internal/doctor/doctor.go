@@ -48,6 +48,7 @@ type Probe struct {
 	Self      func() (string, error)
 	VMs       func(ctx context.Context) ([]lab.VMInfo, error)
 	HasBase   func(ctx context.Context, env lab.Env) bool
+	Outdated  func(ctx context.Context) ([]string, error) // lab VMs built by another version
 	Code      func() (string, error)
 }
 
@@ -69,10 +70,11 @@ func System(mgr *lab.Manager) Probe {
 			out, err := exec.Command(bin, "version").Output()
 			return strings.TrimSpace(string(out)), err
 		},
-		Self:    os.Executable,
-		VMs:     mgr.VMs,
-		HasBase: mgr.HasBase,
-		Code:    lab.CodeBinary,
+		Self:     os.Executable,
+		VMs:      mgr.VMs,
+		HasBase:  mgr.HasBase,
+		Outdated: mgr.Outdated,
+		Code:     lab.CodeBinary,
 	}
 }
 
@@ -172,6 +174,10 @@ func Check(ctx context.Context, mgr *lab.Manager, p Probe, version string) []Fin
 		}
 		if len(running) > 0 {
 			add(Info, fmt.Sprintf("running: %s (%.1f GiB)", strings.Join(running, ", "), float64(mem)/gib), "", "")
+		}
+		if old, err := p.Outdated(ctx); err == nil && len(old) > 0 {
+			add(Info, strings.Join(old, ", ")+" built by another version of awesome_labs",
+				"Built by an older (or other) awesome_labs or with other VM sizes, so they may lack what this version's exercises need. Their next start builds them again — from the saved copy when it is up to date, in seconds.", "")
 		}
 		if len(stray) > 0 {
 			add(Warn, "other lab VMs: "+strings.Join(stray, ", "), "They aren't part of an environment and only take up space.", "awesome_labs vms delete <name>")

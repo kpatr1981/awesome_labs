@@ -107,9 +107,8 @@ auto_stop: true
 # seconds). The web interface checks when it starts and once a day. 0 = never.
 # delete_stopped_after_days: 0
 
-# VM sizes. Changes apply when a VM is created: run
-#   awesome_labs env rebuild docker|k8s
-# afterwards. Defaults shown; the Kubernetes nodes need at least 2 CPUs / 2GiB.
+# VM sizes. A change rebuilds that environment's VMs on their next start
+# (from scratch: 5–20 minutes). Defaults shown; the Kubernetes nodes need at least 2 CPUs / 2GiB.
 # docker:       {cpus: 2, memory: 4GiB}
 # controlplane: {cpus: 2, memory: 3584MiB}
 # worker:       {cpus: 2, memory: 4GiB}

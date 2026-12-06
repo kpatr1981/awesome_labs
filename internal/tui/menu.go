@@ -1019,7 +1019,7 @@ func (m *model) aboutText() string {
 	}
 	s := fmt.Sprintf(aboutText, v)
 	if m.newRelease != "" {
-		s += "\n\n" + m.newRelease
+		s += "\n\n" + m.newRelease + "\nawesome_labs upgrade installs it; your progress is kept"
 	}
 	return s
 }

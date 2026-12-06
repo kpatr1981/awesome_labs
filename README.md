@@ -101,7 +101,7 @@ shows the plan.
 ## Download
 
 You can skip building: the [latest release](https://github.com/kpatr1981/awesome_labs/releases/latest)
-(v0.34.0) has static binaries for Linux and macOS on x86-64 and ARM. On Linux x86-64:
+(v0.35.0) has static binaries for Linux and macOS on x86-64 and ARM. On Linux x86-64:
 
 ```bash
 curl -fLo awesome_labs https://github.com/kpatr1981/awesome_labs/releases/latest/download/awesome_labs-linux-amd64
@@ -136,26 +136,40 @@ or take the Markdown in `book/md/` to pandoc for an EPUB or a typeset PDF. `awes
 
 Your progress and notes live in `~/.awesome_labs/` (`progress.json`, `notes.json`), not in
 the binary, so a new release picks up where the old one left off. `awesome_labs version --check`
-tells you when one is out.
+tells you when one is out. Close awesome_labs (the browser UI and any running command) and run:
 
 ```bash
-# 1. close awesome_labs (the browser UI and any running command): only one runs at a time
-# 2. optional: back up your progress
-cp ~/.awesome_labs/progress.json ~/.awesome_labs/progress.json.bak
-# 3. get the new build: download it as in Download above, or from a clone:
-git pull && make build
-# 4. replace the one on your PATH, then check
-./awesome_labs install
+awesome_labs upgrade
+```
+
+It downloads the latest release for your OS and architecture, checks it against the release's
+`SHA256SUMS`, makes sure it runs, and only then puts it in place of the binary you ran, in one
+step, so a failed download leaves the old one as it was. `--version v0.33.0` installs a given
+release instead (to go back one), and `--force` reinstalls even when you're up to date.
+Without write access to the binary's folder, run `awesome_labs install --bin-dir DIR` with
+the new build instead.
+
+Releases up to v0.34.0 have no `upgrade`; update those once by hand:
+
+```bash
+# close awesome_labs first: only one runs at a time
+cp ~/.awesome_labs/progress.json ~/.awesome_labs/progress.json.bak   # optional
+# get the new build: download it as in Download above, or from a clone: git pull && make build
+./awesome_labs install                                               # replaces the one on your PATH
 awesome_labs version && awesome_labs doctor
 ```
 
 Progress is kept by exercise id, and ids stay the same between releases. If a release drops an
 exercise, it leaves the list, but its entry stays in `progress.json`.
 
-When a release changes how a lab VM is built (its template, bootstrap scripts, lab kit or
-pinned versions), the saved copy of that VM is out of date. The first exercise in that
-environment rebuilds it (5–20 minutes), and your progress is not touched.
-`awesome_labs env prepare docker` (or `k8s`, `offsec`) does that ahead of time.
+awesome_labs remembers what each lab VM and saved copy was built from: its template and size,
+the bootstrap scripts, the lab kit and the pinned versions. When a release changes any of
+them, the VMs left from the old version (stopped ones too) and the saved copies are out of
+date, so they may lack what the new exercises need. The next start of that environment
+deletes them and builds it again (5–20 minutes); your progress is not touched, and lab VMs
+hold nothing of yours between exercises. `awesome_labs env prepare docker` (or `k8s`,
+`offsec`) does that ahead of time, and `awesome_labs doctor` lists the VMs still to rebuild.
+Changing a VM's size in the settings rebuilds it the same way.
 
 ## Using awesome_labs
 
@@ -307,8 +321,8 @@ Settings live in `~/.awesome_labs/config.yaml`; the Settings page edits them.
 on_exit: stop                  # stop · delete · keep — what ctrl+c does to the lab VMs
 auto_stop: true                # stop idle lab VMs (see "Only what's needed runs")
 delete_stopped_after_days: 0   # delete lab VMs stopped this many days (0 = never)
-docker:       {cpus: 2, memory: 4GiB}   # applied when a VM is (re)created:
-controlplane: {cpus: 2, memory: 3584MiB} #   awesome_labs env rebuild docker|k8s
+docker:       {cpus: 2, memory: 4GiB}   # a size change rebuilds that environment's
+controlplane: {cpus: 2, memory: 3584MiB} #   VMs on their next start
 worker:       {cpus: 2, memory: 4GiB}
 ```
 
@@ -339,6 +353,7 @@ awesome_labs vms                        # every lab VM with status, CPU and memo
 awesome_labs vms stop|delete <name|all> # e.g. vms delete kl-offsec · vms stop all
 awesome_labs doctor [--fix]             # check this machine for the usual trouble
 awesome_labs version [--check]          # this build's version; --check: is a newer release out?
+awesome_labs upgrade [--version vX.Y.Z] [--force]   # install the latest release; progress is kept
 ```
 
 Only **one awesome_labs runs at a time**: the web server and every command that changes

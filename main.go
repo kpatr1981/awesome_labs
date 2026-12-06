@@ -73,6 +73,9 @@ usage:
   awesome_labs notebook <id>           author tool: print the starter notebook start writes for a notebook exercise
   awesome_labs doctor [--fix]          check this machine and awesome_labs for the usual trouble
   awesome_labs version [--check]       this build's version (--check: is a newer release out?)
+  awesome_labs upgrade [--version vX.Y.Z] [--force]
+                                  replace this binary with the latest release (checked against SHA256SUMS);
+                                  progress, notes and settings are kept
 
 environment:
   AWESOME_LABS_EXERCISES=dir           load exercises from disk instead of the built-in set
@@ -186,11 +189,13 @@ func run(args []string) error {
 				return fmt.Errorf("checking for a newer release: %w", err)
 			}
 			if update.Newer(version, r.Tag) {
-				fmt.Printf("%s is out: %s\n", r.Tag, r.URL)
+				fmt.Printf("%s is out: %s\nawesome_labs upgrade installs it; your progress is kept\n", r.Tag, r.URL)
 			} else {
 				fmt.Printf("up to date (latest release: %s)\n", r.Tag)
 			}
 		}
+	case "upgrade":
+		return upgrade(ctx, rest, mgr.StateDir, os.Stdout)
 	case "doctor":
 		if len(rest) > 0 && rest[0] == "--fix" {
 			mgr.ClearStaleBusy()

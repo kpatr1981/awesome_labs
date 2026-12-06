@@ -20,6 +20,7 @@ func probe() Probe {
 		Self:      func() (string, error) { return "/self", nil },
 		VMs:       func(context.Context) ([]lab.VMInfo, error) { return nil, nil },
 		HasBase:   func(context.Context, lab.Env) bool { return true },
+		Outdated:  func(context.Context) ([]string, error) { return nil, nil },
 		Code:      func() (string, error) { return "/usr/bin/code", nil },
 	}
 }

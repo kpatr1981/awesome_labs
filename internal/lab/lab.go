@@ -236,6 +236,24 @@ func (m *Manager) ensure(ctx context.Context, env Env, log io.Writer) error {
 	if err != nil {
 		return err
 	}
+	// VMs built by another awesome_labs (or with other sizes) may lack what
+	// this one's exercises need: the environment is built again (see vmkey.go).
+	for _, vm := range env.VMs {
+		if !m.outdated(env, vm, all) {
+			continue
+		}
+		fmt.Fprintf(log, "==> %s was built by another version of awesome_labs or with other VM sizes — building it again\n", env.Title)
+		for _, vm := range env.VMs {
+			if all[vm.Name].Status != "" {
+				if err := lima.Delete(ctx, vm.Name, m.detail(log)); err != nil {
+					return err
+				}
+			}
+			m.forgetVM(vm)
+		}
+		m.setClean(env, false)
+		return m.ensure(ctx, env, log)
+	}
 	// A whole environment created now is cloned from its saved bases when
 	// they are up to date, or else built from scratch and its bases saved.
 	missing := 0
@@ -256,6 +274,9 @@ func (m *Manager) ensure(ctx context.Context, env Env, log io.Writer) error {
 		}
 		m.setClean(env, false) // a boot or a fresh VM goes through reset again
 		wg.Add(1)
+		if st == "" {
+			m.forgetVM(vm) // recorded again once it is bootstrapped or cloned
+		}
 		go func(i int, vm VM, st string) {
 			defer wg.Done()
 			pw := prefixWriter(m.detail(log), vm.Hostname)
@@ -297,6 +318,14 @@ func (m *Manager) ensure(ctx context.Context, env Env, log io.Writer) error {
 		}
 		return m.ensure(ctx, env, log)
 	}
+	if fromBase {
+		// usableBases checked that the bases match what this build carries
+		for _, vm := range env.VMs {
+			if err := m.recordVM(env, vm); err != nil {
+				return err
+			}
+		}
+	}
 	if err := m.pushKit(ctx, env, log); err != nil {
 		return err
 	}
@@ -331,6 +360,9 @@ func (m *Manager) ensure(ctx context.Context, env Env, log io.Writer) error {
 	for _, vm := range env.VMs {
 		resetSSHMux(vm.Name) // pick up new group memberships (docker group)
 		if _, err := m.root(ctx, vm, "echo "+KitVersion+" >/var/lib/kubelab/ready", nil, log); err != nil {
+			return err
+		}
+		if err := m.recordVM(env, vm); err != nil {
 			return err
 		}
 	}
