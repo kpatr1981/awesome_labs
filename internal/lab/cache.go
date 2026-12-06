@@ -71,7 +71,7 @@ var (
 		rtContainerd: `ctr -n k8s.io images ls -q | grep -v -e '^sha256:' -e '@sha256:' | sort -u`,
 	}
 	saveImageCmd = map[string]string{
-		rtDocker:     `docker save --platform "linux/$(dpkg --print-architecture)" "$REF"`,
+		rtDocker: `docker save --platform "linux/$(dpkg --print-architecture)" "$REF"`,
 		// containerd doesn't download a layer whose snapshot another image already
 		// unpacked, so the image runs but can't be exported ("content digest ... not
 		// found"): fetch the missing blobs and export again. Into a file first, so a
