@@ -101,7 +101,7 @@ shows the plan.
 ## Download
 
 You can skip building: the [latest release](https://github.com/kpatr1981/awesome_labs/releases/latest)
-(v0.23.0) has static binaries for Linux and macOS on x86-64 and ARM. On Linux x86-64:
+(v0.34.0) has static binaries for Linux and macOS on x86-64 and ARM. On Linux x86-64:
 
 ```bash
 curl -fLo awesome_labs https://github.com/kpatr1981/awesome_labs/releases/latest/download/awesome_labs-linux-amd64
@@ -131,6 +131,31 @@ chapter per module, with the hints and solutions at the end of each part. Open
 `book/html/index.html` to read it in a browser (it prints to PDF cleanly, a module per chapter),
 or take the Markdown in `book/md/` to pandoc for an EPUB or a typeset PDF. `awesome_labs book -o DIR
 [-format html,md] [tracks...]` does the same for chosen tracks.
+
+## Upgrading
+
+Your progress and notes live in `~/.awesome_labs/` (`progress.json`, `notes.json`), not in
+the binary, so a new release picks up where the old one left off. `awesome_labs version --check`
+tells you when one is out.
+
+```bash
+# 1. close awesome_labs (the browser UI and any running command): only one runs at a time
+# 2. optional: back up your progress
+cp ~/.awesome_labs/progress.json ~/.awesome_labs/progress.json.bak
+# 3. get the new build: download it as in Download above, or from a clone:
+git pull && make build
+# 4. replace the one on your PATH, then check
+./awesome_labs install
+awesome_labs version && awesome_labs doctor
+```
+
+Progress is kept by exercise id, and ids stay the same between releases. If a release drops an
+exercise, it leaves the list, but its entry stays in `progress.json`.
+
+When a release changes how a lab VM is built (its template, bootstrap scripts, lab kit or
+pinned versions), the saved copy of that VM is out of date. The first exercise in that
+environment rebuilds it (5–20 minutes), and your progress is not touched.
+`awesome_labs env prepare docker` (or `k8s`, `offsec`) does that ahead of time.
 
 ## Using awesome_labs
 
