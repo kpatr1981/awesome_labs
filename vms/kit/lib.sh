@@ -1639,7 +1639,8 @@ http_code() { curl -s -o /dev/null -m 5 -w '%{http_code}' "$1"; }
 # web_target NAME PORT   (python source on stdin)
 # Run a stdlib-only Python web app (the deliberately vulnerable target) in a
 # container named kl-NAME, served on 127.0.0.1:PORT. The app source is read from
-# stdin; $PORT is exported into it. Registers its own teardown for the next reset
+# stdin; $PORT is exported into it. Files the setup put in /srv/kl/NAME/files are
+# mounted read-only at /files. Registers its own teardown for the next reset
 # and waits until it answers.
 web_target() {
   local name=$1 port=$2 dir=/srv/kl/$1
@@ -1653,6 +1654,8 @@ web_target() {
   for v in FLAG SECRET DBUSER DBPASS; do
     [ -n "${!v:-}" ] && fwd+=(-e "$v=${!v}")
   done
+  # extra files the app serves: a setup puts them in /srv/kl/NAME/files first
+  [ -d "$dir/files" ] && fwd+=(-v "$dir/files:/files:ro")
   docker run -d --name "kl-$name" --restart unless-stopped \
     -p "127.0.0.1:$port:$port" "${fwd[@]}" \
     -v "$dir/app.py:/app/app.py:ro" python:3.12-alpine \
